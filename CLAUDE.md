@@ -137,3 +137,12 @@ Environment variables:
 - `uuid` - Command tracking IDs
 - `chrono` - Time handling
 - `tracing` - Logging
+
+## Skill Routing
+
+当遇到以下可以客观判断的情况时，使用 `Skill("ce-debug")` 进行调试：
+
+- 命令返回非零退出码
+- 输出中出现错误信息、堆栈跟踪、或测试失败
+- 同一操作连续失败 2 次及以上
+

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Handoff"
+  short_description: "Generate handoff docs for next AI agent"
+  default_prompt: "Use $agent-handoff to generate a handoff document for the next AI agent from this session."
