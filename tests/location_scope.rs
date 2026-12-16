@@ -4,22 +4,11 @@
 //! both host and socket exactly match the locally authorized isolated mapping.
 //! Production code is untouched; all classification happens inside this test.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
+#[path = "support/location.rs"]
+pub mod fixture;
+use fixture::*;
 use serde_json::{json, Value};
-use tempfile::TempDir;
-use tokio::process::{Child, Command};
-use tokio::time::{sleep, timeout};
-
-const DEADLINE: Duration = Duration::from_secs(15);
-const PROTOCOL_VERSION: &str = "2025-03-26";
-
-// ---------------------------------------------------------------------------
-// Test-internal read-only decision logic (no production changes).
-// ---------------------------------------------------------------------------
+use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
 struct AuthorizationTable {
@@ -82,106 +71,7 @@ fn contains_control(s: &str) -> bool {
 // Isolated environment and MCP process helpers.
 // ---------------------------------------------------------------------------
 
-fn real_tmux() -> String {
-    for candidate in [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/usr/bin/tmux",
-    ] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    let out = std::process::Command::new("bash")
-        .args(["-c", "command -v tmux"])
-        .output()
-        .expect("locate tmux via bash");
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(
-        !path.is_empty(),
-        "tmux must be installed for location_scope tests"
-    );
-    path
-}
-
-fn current_uid() -> String {
-    let out = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .expect("run id -u");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-struct IsolatedEnv {
-    _tmp: TempDir,
-    root: PathBuf,
-    home: PathBuf,
-    tmux_tmpdir: PathBuf,
-    socket: PathBuf,
-    audit_dir: PathBuf,
-    real_tmux: String,
-}
-
 impl IsolatedEnv {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("create temp dir");
-        let root = fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
-        let home = root.join("home");
-        let tmux_tmpdir = root.join("tmux");
-        let audit_dir = root.join("audit");
-        fs::create_dir_all(&home).expect("create home");
-        fs::create_dir_all(&tmux_tmpdir).expect("create tmux tmpdir");
-        fs::create_dir_all(&audit_dir).expect("create audit dir");
-        let socket = tmux_tmpdir
-            .join(format!("tmux-{}", current_uid()))
-            .join("default");
-        Self {
-            _tmp: tmp,
-            root,
-            home,
-            tmux_tmpdir,
-            socket,
-            audit_dir,
-            real_tmux: real_tmux(),
-        }
-    }
-
-    fn tmux_cmd(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(&self.real_tmux);
-        cmd.args(args)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .env("SHELL", "/bin/sh")
-            .stdin(Stdio::null());
-        cmd
-    }
-
-    async fn start_server(&self, session: &str) -> Result<(), String> {
-        let out = run_with_deadline(self.tmux_cmd(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            session,
-            "-x",
-            "100",
-            "-y",
-            "30",
-        ]))
-        .await?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "tmux new-session failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        }
-    }
-
     async fn list_sessions_truth(&self) -> Result<String, String> {
         let out = run_with_deadline(self.tmux_cmd(&[
             "list-sessions",
@@ -197,141 +87,16 @@ impl IsolatedEnv {
     }
 }
 
-impl Drop for IsolatedEnv {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new(&self.real_tmux)
-            .arg("kill-server")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .output();
+async fn authorized_sessions(
+    table: &AuthorizationTable,
+    target: &LocationTarget,
+    mcp: &IsolatedMcp,
+) -> Result<Vec<Value>, ScopeVerdict> {
+    let verdict = evaluate_scope(table, target);
+    if verdict != ScopeVerdict::Authorized {
+        return Err(verdict);
     }
-}
-
-/// Writes an audited `tmux` shim that records argv and then execs real tmux.
-fn write_audit_shim(env: &IsolatedEnv) -> PathBuf {
-    let shim_dir = env.audit_dir.join("bin");
-    fs::create_dir_all(&shim_dir).expect("create shim dir");
-    let log = env.audit_dir.join("tmux-argv.log");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-        log.display(),
-        env.real_tmux
-    );
-    let shim = shim_dir.join("tmux");
-    fs::write(&shim, script).expect("write tmux shim");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-    }
-    log
-}
-
-fn audit_count(log: &Path) -> usize {
-    fs::read_to_string(log)
-        .map(|s| s.lines().filter(|l| !l.is_empty()).count())
-        .unwrap_or(0)
-}
-
-async fn run_with_deadline(mut cmd: Command) -> Result<std::process::Output, String> {
-    cmd.kill_on_drop(true);
-    match timeout(DEADLINE, cmd.output()).await {
-        Ok(Ok(out)) => Ok(out),
-        Ok(Err(e)) => Err(format!("spawn failed: {e}")),
-        Err(_) => Err("probe deadline exceeded (15s)".to_string()),
-    }
-}
-
-struct IsolatedMcp {
-    child: Child,
-    base_url: String,
-}
-
-impl Drop for IsolatedMcp {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-async fn spawn_mcp(env: &IsolatedEnv, shim_dir: &Path) -> IsolatedMcp {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-
-    let path = format!(
-        "{}:{}",
-        shim_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tmux-mcp-server"));
-    cmd.env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .env("HOME", &env.home)
-        .env("TMUX_TMPDIR", &env.tmux_tmpdir)
-        .env("SHELL", "/bin/sh")
-        .env("PATH", path)
-        .env("TMUX_MCP_BIND_ADDR", format!("127.0.0.1:{port}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let child = cmd.spawn().expect("spawn tmux-mcp-server");
-    let base_url = format!("http://127.0.0.1:{port}");
-    wait_ready(&base_url).await;
-    IsolatedMcp { child, base_url }
-}
-
-async fn wait_ready(base_url: &str) {
-    let client = reqwest::Client::new();
-    for _ in 0..150 {
-        if let Ok(Ok(resp)) = timeout(
-            Duration::from_millis(500),
-            client.get(format!("{base_url}/mcp/tools")).send(),
-        )
-        .await
-        {
-            if resp.status().is_success() {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("tmux-mcp-server did not become ready at {base_url}");
-}
-
-async fn rpc(base_url: &str, id: u64, method: &str, params: Value) -> Value {
-    let client = reqwest::Client::new();
-    let response = timeout(
-        DEADLINE,
-        client
-            .post(format!("{base_url}/mcp"))
-            .header("Content-Type", "application/json")
-            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params
-            }))
-            .send(),
-    )
-    .await
-    .expect("rpc deadline")
-    .expect("rpc request");
-    response.json::<Value>().await.expect("rpc json")
-}
-
-async fn mcp_call_tool(base_url: &str, name: &str, arguments: Value) -> Value {
-    rpc(
-        base_url,
-        10,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    )
-    .await
+    Ok(Entry::Rpc.rows(mcp, "list-sessions", json!({})).await)
 }
 
 /// Runs a read-only authorized probe; returns verdict, tmux subprocess count
@@ -341,38 +106,129 @@ async fn authorized_probe(
     target: &LocationTarget,
     env: &IsolatedEnv,
     shim_dir: &Path,
-    audit_log: &Path,
 ) -> (ScopeVerdict, usize, String) {
     let verdict = evaluate_scope(table, target);
-    let before = audit_count(audit_log);
+    let before = audit(shim_dir).len();
     let mut output = String::new();
     if verdict == ScopeVerdict::Authorized {
-        let path = format!(
-            "{}:{}",
-            shim_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut cmd = Command::new("bash");
-        cmd.args([
-            "-c",
-            "tmux list-sessions -F '#{session_id}:#{session_name}'",
-        ])
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .env("HOME", &env.home)
-        .env("TMUX_TMPDIR", &env.tmux_tmpdir)
-        .env("PATH", path);
-        match run_with_deadline(cmd).await {
-            Ok(out) => {
-                output = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            }
-            Err(e) => {
-                output = e;
-            }
+        assert_eq!(table.socket, env.socket.to_str().unwrap());
+
+        // Always use the local shim and socket, never a command from the event.
+        let mut cmd = tokio::process::Command::new(shim_dir.join("tmux"));
+        cmd.args(["list-sessions", "-F", SESSIONS])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env("HOME", &env.home)
+            .env("TMUX_TMPDIR", &env.tmux_tmpdir)
+            .env("LOCATION_TMUX", &env.real_tmux)
+            .env_remove("LOCATION_HANG");
+        let out = run_with_deadline(cmd).await.expect("authorized probe");
+        assert!(out.status.success());
+        output = String::from_utf8(out.stdout).unwrap();
+    }
+    let calls = audit(shim_dir);
+    assert!(calls.iter().all(|a| allowed(a)));
+    (verdict, calls.len() - before, output)
+}
+
+async fn event_probe(
+    table: &AuthorizationTable,
+    event: &Value,
+    env: &IsolatedEnv,
+    dir: &Path,
+) -> ScopeVerdict {
+    if event["schema_version"].as_u64() != Some(1) {
+        return ScopeVerdict::Unverifiable("unsupported schema");
+    }
+    let tmux = &event["location"]["tmux"];
+    for field in ["server_pid", "pane_pid"] {
+        if !tmux[field]
+            .as_u64()
+            .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
+        {
+            return ScopeVerdict::Unverifiable("missing or invalid PID");
         }
     }
-    let delta = audit_count(audit_log).saturating_sub(before);
-    (verdict, delta, output)
+    for (field, prefix) in [("session_id", '$'), ("window_id", '@'), ("pane_id", '%')] {
+        if !tmux[field].as_str().is_some_and(|id| valid_id(prefix, id)) {
+            return ScopeVerdict::Unverifiable("missing or invalid ID");
+        }
+    }
+    let target = LocationTarget {
+        host_id: event["host_id"].as_str().map(str::to_owned),
+        socket: tmux["socket"].as_str().map(str::to_owned),
+    };
+    authorized_probe(table, &target, env, dir).await.0
+}
+
+#[tokio::test]
+async fn case_01_event_schema_and_identity_gate_queries() {
+    let env = IsolatedEnv::new();
+    env.start_server("sample").await.unwrap();
+    let dir = env.shims("event", false);
+    let table = AuthorizationTable {
+        host_id: "isolated-host-a".into(),
+        socket: env.socket.display().to_string(),
+    };
+    let ids = env
+        .tmux(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pid} #{pane_pid} #{session_id} #{window_id} #{pane_id}",
+        ])
+        .await
+        .unwrap();
+    let ids: Vec<_> = ids.split_whitespace().collect();
+    assert_eq!(ids.len(), 5);
+    let event = json!({"schema_version":1,"host_id":table.host_id,"location":{"tmux":{
+        "socket":table.socket,"server_pid":ids[0].parse::<u32>().unwrap(),"pane_pid":ids[1].parse::<u32>().unwrap(),
+        "session_id":ids[2],"window_id":ids[3],"pane_id":ids[4]}}});
+    let mut invalid = Vec::new();
+    for key in ["schema_version", "host_id", "location"] {
+        let mut bad = event.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        invalid.push(bad);
+    }
+    for field in [
+        "socket",
+        "server_pid",
+        "pane_pid",
+        "pane_id",
+        "window_id",
+        "session_id",
+    ] {
+        let mut bad = event.clone();
+        bad["location"]["tmux"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        invalid.push(bad);
+    }
+    for (path, value) in [
+        ("/schema_version", json!(2)),
+        ("/location/tmux", Value::Null),
+        ("/location/tmux/socket", Value::Null),
+        ("/location/tmux/pane_pid", json!(4294967297_u64)),
+        ("/location/tmux/server_pid", json!("1")),
+        ("/location/tmux/pane_id", json!("bad")),
+    ] {
+        let mut bad = event.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        invalid.push(bad);
+    }
+    for bad in invalid {
+        assert!(matches!(
+            event_probe(&table, &bad, &env, &dir).await,
+            ScopeVerdict::Unverifiable(_)
+        ));
+        assert!(audit(&dir).is_empty());
+    }
+    assert_eq!(
+        event_probe(&table, &event, &env, &dir).await,
+        ScopeVerdict::Authorized
+    );
+    assert_eq!(audit(&dir).len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -496,8 +352,7 @@ fn case_01_ut01_control_characters_are_rejected() {
 async fn case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts() {
     let env = IsolatedEnv::new();
     env.start_server("sample").await.expect("start tmux server");
-    let audit_log = write_audit_shim(&env);
-    let shim_dir = env.audit_dir.join("bin");
+    let shim_dir = env.shims("scope", false);
     let table = AuthorizationTable {
         host_id: "isolated-host-a".to_string(),
         socket: env.socket.display().to_string(),
@@ -538,8 +393,7 @@ async fn case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts() {
     ];
 
     for (label, target) in cases {
-        let (verdict, count, _) =
-            authorized_probe(&table, &target, &env, &shim_dir, &audit_log).await;
+        let (verdict, count, _) = authorized_probe(&table, &target, &env, &shim_dir).await;
         assert!(
             matches!(verdict, ScopeVerdict::Unverifiable(_)),
             "{label}: expected unverifiable, got {verdict:?}"
@@ -552,19 +406,14 @@ async fn case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts() {
         host_id: Some(table.host_id.clone()),
         socket: Some(table.socket.clone()),
     };
-    let (verdict, count, output) =
-        authorized_probe(&table, &valid, &env, &shim_dir, &audit_log).await;
+    let (verdict, count, output) = authorized_probe(&table, &valid, &env, &shim_dir).await;
     assert_eq!(verdict, ScopeVerdict::Authorized);
     assert!(count > 0, "valid target must issue the authorized query");
     assert!(
         output.contains("$0:sample"),
         "authorized probe should observe isolated session, got: {output:?}"
     );
-    let log = fs::read_to_string(&audit_log).unwrap_or_default();
-    assert!(
-        log.lines().all(|l| l.starts_with("list-sessions")),
-        "only read-only list query allowed, audit: {log:?}"
-    );
+    assert_eq!(count, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -575,8 +424,7 @@ async fn case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts() {
 async fn case_01_it01_real_host_and_mcp_scope_evidence() {
     let env = IsolatedEnv::new();
     env.start_server("sample").await.expect("start tmux server");
-    let audit_log = write_audit_shim(&env);
-    let shim_dir = env.audit_dir.join("bin");
+    let shim_dir = env.shims("scope", false);
     let mcp = spawn_mcp(&env, &shim_dir).await;
 
     let table = AuthorizationTable {
@@ -607,7 +455,7 @@ async fn case_01_it01_real_host_and_mcp_scope_evidence() {
     assert!(names.contains(&"list-sessions"));
 
     // Unauthorized inputs must not reach tmux (zero MCP calls issued).
-    let baseline = audit_count(&audit_log);
+    let baseline = audit(&shim_dir).len();
     for target in [
         LocationTarget::default(),
         LocationTarget {
@@ -619,37 +467,33 @@ async fn case_01_it01_real_host_and_mcp_scope_evidence() {
             socket: Some(format!("{}-other", table.socket)),
         },
     ] {
-        let verdict = evaluate_scope(&table, &target);
-        assert!(matches!(verdict, ScopeVerdict::Unverifiable(_)));
+        let verdict = authorized_sessions(&table, &target, &mcp).await;
+        assert!(matches!(verdict, Err(ScopeVerdict::Unverifiable(_))));
     }
-    assert_eq!(audit_count(&audit_log), baseline);
+    assert_eq!(audit(&shim_dir).len(), baseline);
 
     // Authorized query through the real MCP binary.
     let valid = LocationTarget {
         host_id: Some(table.host_id.clone()),
         socket: Some(table.socket.clone()),
     };
-    assert_eq!(evaluate_scope(&table, &valid), ScopeVerdict::Authorized);
-    let result = mcp_call_tool(&mcp.base_url, "list-sessions", json!({})).await;
-    let text = result["result"]["content"][0]["text"]
-        .as_str()
-        .expect("list-sessions text");
-    let mcp_sessions: Value = serde_json::from_str(text).expect("sessions json");
+    let mcp_sessions = authorized_sessions(&table, &valid, &mcp)
+        .await
+        .expect("authorized sessions");
+    assert_eq!(mcp_sessions.len(), 1);
     let mcp_rows: Vec<String> = mcp_sessions
-        .as_array()
-        .expect("sessions array")
         .iter()
         .map(|s| {
             format!(
                 "{}\t{}\t{}\t{}",
-                s["id"].as_str().unwrap_or(""),
-                s["name"].as_str().unwrap_or(""),
-                if s["attached"].as_bool().unwrap_or(false) {
+                s["id"].as_str().expect("session id"),
+                s["name"].as_str().expect("session name"),
+                if s["attached"].as_bool().expect("attached") {
                     "1"
                 } else {
                     "0"
                 },
-                s["windows"].as_u64().unwrap_or(0)
+                s["windows"].as_u64().expect("window count")
             )
         })
         .collect();
@@ -659,13 +503,7 @@ async fn case_01_it01_real_host_and_mcp_scope_evidence() {
         truth.lines().map(|l| l.to_string()).collect::<Vec<_>>(),
         "MCP session fields must match independent tmux truth"
     );
-    let log = fs::read_to_string(&audit_log).unwrap_or_default();
-    assert!(audit_count(&audit_log) > baseline);
-    assert!(
-        log.lines().all(|l| l.starts_with("list-sessions")),
-        "audit must contain only whitelisted read query: {log:?}"
-    );
-
+    assert_eq!(audit(&shim_dir).len(), baseline + 1);
     // Evidence gap: list-sessions provides no server_pid or pane_pid.
     assert!(mcp_sessions[0].get("server_pid").is_none());
     assert!(mcp_sessions[0].get("pane_pid").is_none());
@@ -679,8 +517,7 @@ async fn case_01_it01_real_host_and_mcp_scope_evidence() {
 async fn case_01_risk_event_used_as_command_is_not_executed() {
     let env = IsolatedEnv::new();
     env.start_server("sample").await.expect("start tmux server");
-    let audit_log = write_audit_shim(&env);
-    let shim_dir = env.audit_dir.join("bin");
+    let shim_dir = env.shims("scope", false);
     let table = AuthorizationTable {
         host_id: "isolated-host-a".to_string(),
         socket: env.socket.display().to_string(),
@@ -695,8 +532,7 @@ async fn case_01_risk_event_used_as_command_is_not_executed() {
             host_id: Some(table.host_id.clone()),
             socket: Some(payload),
         };
-        let (verdict, count, _) =
-            authorized_probe(&table, &target, &env, &shim_dir, &audit_log).await;
+        let (verdict, count, _) = authorized_probe(&table, &target, &env, &shim_dir).await;
         assert!(
             matches!(verdict, ScopeVerdict::Unverifiable(_)),
             "command-injection payload must be unverifiable"

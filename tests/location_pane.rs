@@ -3,22 +3,10 @@
 //! Read-only verification that pane identity is compared via structured IDs
 //! and server PID evidence, never by pane title. Production code is untouched.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
+#[path = "support/location.rs"]
+pub mod fixture;
+use fixture::*;
 use serde_json::{json, Value};
-use tempfile::TempDir;
-use tokio::process::{Child, Command};
-use tokio::time::{sleep, timeout};
-
-const DEADLINE: Duration = Duration::from_secs(15);
-const PROTOCOL_VERSION: &str = "2025-03-26";
-
-// ---------------------------------------------------------------------------
-// Test-internal read-only decision logic (no production changes).
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PaneLocation {
@@ -68,11 +56,6 @@ enum PaneVerdict {
     InsufficientEvidence(&'static str),
 }
 
-fn valid_id(prefix: char, id: &str) -> bool {
-    id.strip_prefix(prefix)
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-}
-
 fn evaluate_pane(
     location: &PaneLocation,
     truth: &ServerTruth,
@@ -90,10 +73,11 @@ fn evaluate_pane(
     if server_pid != truth.server_pid {
         return PaneVerdict::NoMatch;
     }
-    if let Some(socket) = location.socket.as_deref() {
-        if socket != truth.socket {
-            return PaneVerdict::NoMatch;
-        }
+    let Some(socket) = location.socket.as_deref().filter(|s| !s.is_empty()) else {
+        return PaneVerdict::InsufficientEvidence("missing socket");
+    };
+    if socket != truth.socket {
+        return PaneVerdict::NoMatch;
     }
     if observations.is_empty() {
         return PaneVerdict::NoMatch;
@@ -109,7 +93,7 @@ fn evaluate_pane(
         .filter(|o| {
             o.session_id
                 .as_deref()
-                .is_none_or(|s| s == location.session_id)
+                .is_some_and(|s| s == location.session_id)
                 && o.window_id.as_deref() == Some(location.window_id.as_str())
                 && o.pane_id.as_deref() == Some(location.pane_id.as_str())
         })
@@ -178,22 +162,26 @@ fn location_from_truth(truth: &ServerTruth, pane: &PaneTruth) -> PaneLocation {
     }
 }
 
-fn observations_from_mcp_rows(rows: &[Value], window_id: &str) -> Vec<PaneObservation> {
+fn observations_from_mcp_rows(rows: &[Value], session_id: &str) -> Vec<PaneObservation> {
     rows.iter()
         .map(|v| PaneObservation {
-            session_id: None,
+            session_id: Some(session_id.to_owned()),
             window_id: v
                 .get("window_id")
                 .and_then(|x| x.as_str())
-                .or(Some(window_id))
                 .map(str::to_string),
             pane_id: v.get("id").and_then(|x| x.as_str()).map(str::to_string),
             title: v.get("title").and_then(|x| x.as_str()).map(str::to_string),
             server_pid: v
                 .get("server_pid")
                 .and_then(|x| x.as_u64())
-                .map(|x| x as u32),
-            pane_pid: v.get("pane_pid").and_then(|x| x.as_u64()).map(|x| x as u32),
+                .and_then(|x| u32::try_from(x).ok())
+                .filter(|n| *n > 0),
+            pane_pid: v
+                .get("pane_pid")
+                .and_then(|x| x.as_u64())
+                .and_then(|x| u32::try_from(x).ok())
+                .filter(|n| *n > 0),
         })
         .collect()
 }
@@ -202,102 +190,7 @@ fn observations_from_mcp_rows(rows: &[Value], window_id: &str) -> Vec<PaneObserv
 // Isolated environment and MCP process helpers.
 // ---------------------------------------------------------------------------
 
-fn real_tmux() -> String {
-    for candidate in [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/usr/bin/tmux",
-    ] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    let out = std::process::Command::new("bash")
-        .args(["-c", "command -v tmux"])
-        .output()
-        .expect("locate tmux via bash");
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(
-        !path.is_empty(),
-        "tmux must be installed for location_pane tests"
-    );
-    path
-}
-
-fn current_uid() -> String {
-    let out = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .expect("run id -u");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-struct IsolatedEnv {
-    _tmp: TempDir,
-    root: PathBuf,
-    home: PathBuf,
-    tmux_tmpdir: PathBuf,
-    socket: PathBuf,
-    real_tmux: String,
-}
-
 impl IsolatedEnv {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("create temp dir");
-        let root = fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
-        let home = root.join("home");
-        let tmux_tmpdir = root.join("tmux");
-        fs::create_dir_all(&home).expect("create home");
-        fs::create_dir_all(&tmux_tmpdir).expect("create tmux tmpdir");
-        let socket = tmux_tmpdir
-            .join(format!("tmux-{}", current_uid()))
-            .join("default");
-        Self {
-            _tmp: tmp,
-            root,
-            home,
-            tmux_tmpdir,
-            socket,
-            real_tmux: real_tmux(),
-        }
-    }
-
-    fn tmux_cmd(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(&self.real_tmux);
-        cmd.args(args)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .env("SHELL", "/bin/sh")
-            .stdin(Stdio::null());
-        cmd
-    }
-
-    async fn start_server(&self, session: &str) -> Result<(), String> {
-        let out = run_with_deadline(self.tmux_cmd(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            session,
-            "-x",
-            "100",
-            "-y",
-            "30",
-        ]))
-        .await?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "tmux new-session failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        }
-    }
-
     async fn truth(&self) -> Result<ServerTruth, String> {
         let out = run_with_deadline(self.tmux_cmd(&[
             "list-panes",
@@ -324,149 +217,20 @@ impl IsolatedEnv {
     }
 }
 
-impl Drop for IsolatedEnv {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new(&self.real_tmux)
-            .arg("kill-server")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .output();
-    }
-}
-
-fn write_audit_shim(env: &IsolatedEnv) -> (PathBuf, PathBuf) {
-    let shim_dir = env.root.join("shim");
-    fs::create_dir_all(&shim_dir).expect("create shim dir");
-    let log = env.root.join("tmux-argv.log");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-        log.display(),
-        env.real_tmux
-    );
-    let shim = shim_dir.join("tmux");
-    fs::write(&shim, script).expect("write tmux shim");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-    }
-    (shim_dir, log)
-}
-
-async fn run_with_deadline(mut cmd: Command) -> Result<std::process::Output, String> {
-    cmd.kill_on_drop(true);
-    match timeout(DEADLINE, cmd.output()).await {
-        Ok(Ok(out)) => Ok(out),
-        Ok(Err(e)) => Err(format!("spawn failed: {e}")),
-        Err(_) => Err("probe deadline exceeded (15s)".to_string()),
-    }
-}
-
-struct IsolatedMcp {
-    child: Child,
-    base_url: String,
-}
-
-impl Drop for IsolatedMcp {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-async fn spawn_mcp(env: &IsolatedEnv, shim_dir: &Path) -> IsolatedMcp {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-
-    let path = format!(
-        "{}:{}",
-        shim_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tmux-mcp-server"));
-    cmd.env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .env("HOME", &env.home)
-        .env("TMUX_TMPDIR", &env.tmux_tmpdir)
-        .env("SHELL", "/bin/sh")
-        .env("PATH", path)
-        .env("TMUX_MCP_BIND_ADDR", format!("127.0.0.1:{port}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let child = cmd.spawn().expect("spawn tmux-mcp-server");
-    let base_url = format!("http://127.0.0.1:{port}");
-    wait_ready(&base_url).await;
-    IsolatedMcp { child, base_url }
-}
-
-async fn wait_ready(base_url: &str) {
-    let client = reqwest::Client::new();
-    for _ in 0..150 {
-        if let Ok(Ok(resp)) = timeout(
-            Duration::from_millis(500),
-            client.get(format!("{base_url}/mcp/tools")).send(),
-        )
-        .await
-        {
-            if resp.status().is_success() {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("tmux-mcp-server did not become ready at {base_url}");
-}
-
-async fn rpc(base_url: &str, id: u64, method: &str, params: Value) -> Value {
-    let client = reqwest::Client::new();
-    let response = timeout(
-        DEADLINE,
-        client
-            .post(format!("{base_url}/mcp"))
-            .header("Content-Type", "application/json")
-            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params
-            }))
-            .send(),
-    )
-    .await
-    .expect("rpc deadline")
-    .expect("rpc request");
-    response.json::<Value>().await.expect("rpc json")
-}
-
-async fn mcp_call_tool_json(base_url: &str, name: &str, arguments: Value) -> Vec<Value> {
-    let body = rpc(
-        base_url,
-        10,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    )
-    .await;
-    let text = body["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing tool text for {name}: {body}"));
-    serde_json::from_str::<Vec<Value>>(text).unwrap_or_else(|e| panic!("parse {name}: {e}: {text}"))
-}
-
 struct LayerResult {
     sessions: Vec<Value>,
     windows: Vec<Value>,
     panes: Vec<Value>,
-    session_id: String,
-    window_id: String,
+    observations: Vec<PaneObservation>,
 }
 
 async fn query_layers(mcp: &IsolatedMcp) -> LayerResult {
+    tokio::time::timeout(DEADLINE, read_layers(mcp))
+        .await
+        .expect("layer probe deadline")
+}
+
+async fn read_layers(mcp: &IsolatedMcp) -> LayerResult {
     let init = rpc(
         &mcp.base_url,
         1,
@@ -491,29 +255,36 @@ async fn query_layers(mcp: &IsolatedMcp) -> LayerResult {
         assert!(names.contains(&required), "tools/list missing {required}");
     }
 
-    let sessions = mcp_call_tool_json(&mcp.base_url, "list-sessions", json!({})).await;
-    let session_id = sessions[0]["id"]
-        .as_str()
-        .expect("session id in list-sessions")
-        .to_string();
-    let windows = mcp_call_tool_json(
-        &mcp.base_url,
-        "list-windows",
-        json!({"sessionId": session_id}),
-    )
-    .await;
-    let window_id = windows[0]["id"]
-        .as_str()
-        .expect("window id in list-windows")
-        .to_string();
-    let panes =
-        mcp_call_tool_json(&mcp.base_url, "list-panes", json!({"windowId": window_id})).await;
+    let sessions = Entry::Rpc.rows(mcp, "list-sessions", json!({})).await;
+
+    let mut observations = Vec::new();
+    let mut windows = Vec::new();
+    let mut panes = Vec::new();
+    for session in &sessions {
+        let sid = session["id"].as_str().expect("session id");
+        assert!(valid_id('$', sid));
+        let children = Entry::Rpc
+            .rows(mcp, "list-windows", json!({"sessionId":sid}))
+            .await;
+        for window in &children {
+            let wid = window["id"].as_str().expect("window id");
+            assert!(valid_id('@', wid));
+            assert_eq!(window["session_id"], sid);
+            let rows = Entry::Rpc
+                .rows(mcp, "list-panes", json!({"windowId":wid}))
+                .await;
+            assert!(rows.iter().all(|row| row["window_id"] == wid));
+            observations.extend(observations_from_mcp_rows(&rows, sid));
+            panes.extend(rows);
+        }
+        windows.extend(children);
+    }
+    assert!(!observations.is_empty(), "empty MCP graph");
     LayerResult {
         sessions,
         windows,
         panes,
-        session_id,
-        window_id,
+        observations,
     }
 }
 
@@ -560,7 +331,18 @@ fn case_02_ut02_id_prefixes_are_validated() {
         "counterexample: fully valid structured IDs with complete evidence"
     );
 
+    assert_eq!(
+        evaluate_pane(&valid, &truth, &[obs[0].clone(), obs[0].clone()]),
+        PaneVerdict::Ambiguous(2)
+    );
+    let rows = [json!({"server_pid":4294967697u64,"pane_pid":402,"id":"%12"})];
+    let parsed = observations_from_mcp_rows(&rows, "$0");
+    assert!(parsed[0].server_pid.is_none() && parsed[0].window_id.is_none());
     for malformed in [
+        PaneLocation {
+            socket: None,
+            ..valid.clone()
+        },
         PaneLocation {
             session_id: "0".to_string(),
             ..valid.clone()
@@ -725,8 +507,8 @@ async fn case_02_at_t02_two_servers_swap_and_missing_pid_evidence() {
     assert_eq!(truth_b.socket, env_b.socket.display().to_string());
     assert!(truth_a.start_time > 0 && truth_b.start_time > 0);
 
-    let (shim_a, _) = write_audit_shim(&env_a);
-    let (shim_b, _) = write_audit_shim(&env_b);
+    let shim_a = env_a.shims("a", false);
+    let shim_b = env_b.shims("b", false);
     let mcp_a = spawn_mcp(&env_a, &shim_a).await;
     let mcp_b = spawn_mcp(&env_b, &shim_b).await;
 
@@ -735,41 +517,57 @@ async fn case_02_at_t02_two_servers_swap_and_missing_pid_evidence() {
 
     // Each list equals its own server's real pane/session/window ID sets.
     for (truth, layers) in [(&truth_a, &layers_a), (&truth_b, &layers_b)] {
-        let truth_sessions: Vec<String> =
-            truth.panes.iter().map(|p| p.session_id.clone()).collect();
-        let mcp_sessions: Vec<String> = layers
-            .sessions
+        for (rows, field) in [
+            (&layers.sessions, 0),
+            (&layers.windows, 1),
+            (&layers.panes, 2),
+        ] {
+            use std::collections::BTreeSet;
+            let actual: BTreeSet<_> = rows
+                .iter()
+                .map(|r| r["id"].as_str().expect("structured id"))
+                .collect();
+            let expected: BTreeSet<_> = truth
+                .panes
+                .iter()
+                .map(|p| {
+                    [
+                        p.session_id.as_str(),
+                        p.window_id.as_str(),
+                        p.pane_id.as_str(),
+                    ][field]
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        let actual: std::collections::BTreeSet<_> = layers
+            .observations
             .iter()
-            .filter_map(|s| s["id"].as_str().map(str::to_string))
+            .map(|o| (&o.session_id, &o.window_id, &o.pane_id))
+            .map(|(s, w, p)| {
+                (
+                    s.as_deref().unwrap(),
+                    w.as_deref().unwrap(),
+                    p.as_deref().unwrap(),
+                )
+            })
             .collect();
-        assert_eq!(
-            mcp_sessions,
-            vec![truth_sessions[0].clone()],
-            "list-sessions IDs must equal truth"
-        );
-        let truth_windows: Vec<String> = truth.panes.iter().map(|p| p.window_id.clone()).collect();
-        let mcp_windows: Vec<String> = layers
-            .windows
-            .iter()
-            .filter_map(|w| w["id"].as_str().map(str::to_string))
-            .collect();
-        assert_eq!(
-            mcp_windows, truth_windows,
-            "list-windows IDs must equal truth"
-        );
-        let truth_panes: Vec<String> = truth.panes.iter().map(|p| p.pane_id.clone()).collect();
-        let mcp_panes: Vec<String> = layers
+        let expected: std::collections::BTreeSet<_> = truth
             .panes
             .iter()
-            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .map(|p| {
+                (
+                    p.session_id.as_str(),
+                    p.window_id.as_str(),
+                    p.pane_id.as_str(),
+                )
+            })
             .collect();
-        assert_eq!(mcp_panes, truth_panes, "list-panes IDs must equal truth");
-        assert_eq!(layers.session_id, truth.panes[0].session_id);
-        assert_eq!(layers.window_id, truth.panes[0].window_id);
+        assert_eq!(actual, expected);
     }
 
-    let obs_a = observations_from_mcp_rows(&layers_a.panes, &layers_a.window_id);
-    let obs_b = observations_from_mcp_rows(&layers_b.panes, &layers_b.window_id);
+    let obs_a = layers_a.observations;
+    let obs_b = layers_b.observations;
 
     // Real MCP results omit server_pid and pane_pid -> explicit gap.
     for obs in obs_a.iter().chain(obs_b.iter()) {
@@ -811,8 +609,8 @@ async fn case_02_at_t02_two_servers_swap_and_missing_pid_evidence() {
         .expect("set title B");
     let layers_a2 = query_layers(&mcp_a).await;
     let layers_b2 = query_layers(&mcp_b).await;
-    let obs_a2 = observations_from_mcp_rows(&layers_a2.panes, &layers_a2.window_id);
-    let obs_b2 = observations_from_mcp_rows(&layers_b2.panes, &layers_b2.window_id);
+    let obs_a2 = layers_a2.observations;
+    let obs_b2 = layers_b2.observations;
     assert_eq!(obs_a2[0].title.as_deref(), Some("same"));
     assert_eq!(obs_b2[0].title.as_deref(), Some("same"));
     assert_eq!(
@@ -843,12 +641,12 @@ async fn case_02_it02_real_host_and_mcp_field_comparison() {
     let env = IsolatedEnv::new();
     env.start_server("sample").await.expect("start tmux server");
     let truth = env.truth().await.expect("truth");
-    let (shim_dir, _) = write_audit_shim(&env);
+    let shim_dir = env.shims("pane", false);
     let mcp = spawn_mcp(&env, &shim_dir).await;
     let layers = query_layers(&mcp).await;
 
     // Per-field comparison against independent truth; missing fields listed.
-    let truth_pane = truth.panes[0].clone();
+    let truth_pane = truth.panes.first().expect("truth pane").clone();
     let mcp_session = &layers.sessions[0];
     assert_eq!(
         mcp_session["id"].as_str(),
@@ -891,7 +689,7 @@ async fn case_02_it02_real_host_and_mcp_field_comparison() {
     }
 
     let location = location_from_truth(&truth, &truth_pane);
-    let obs = observations_from_mcp_rows(&layers.panes, &layers.window_id);
+    let obs = layers.observations;
     assert_eq!(
         evaluate_pane(&location, &truth, &obs),
         PaneVerdict::InsufficientEvidence("missing server_pid or pane_pid in MCP result")

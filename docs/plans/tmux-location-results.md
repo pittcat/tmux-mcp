@@ -1,25 +1,59 @@
-# tmux pane 位置核验测试结果
+# 历史 tmux pane 核验结果
 
-- 计划：`docs/plans/02-pane-location-plan.md`
-- 实施仓库：tmux-mcp
-- 基线源码：`74b010dc1673bb1ce4459ccaa56f9cafa0b102a8`（开工前 `git rev-parse HEAD` 一致）
-- 执行分支：`plan/02-pane-location`
-- 执行日期：2026-12-16
-- 环境：macOS arm64，tmux 3.6a，rustc/cargo 1.100.1，Python 3.14.7
-- 范围：只新增 4 个测试文件与本结果文档；生产源码、Cargo.toml、Cargo.lock、路由、配置未修改。
+2026-12-16 复核。对应本地计划 `02-pane-location-plan.md`。远端基线为 `4c25a46`，原始实现为 `0007682`，发布分支仅移植 pane 相关变更。复测工作目录为发布分支仓库根目录。环境为 macOS arm64、tmux 3.6a、rustc 和 Cargo 1.100.1、Python 3.14.7。
 
-## 1. 结果总览
+**隔离核验测试 PASS，实际历史目标身份核验 BLOCKED。** 生产接口没有提供完整身份。三个列表缺少 server PID，pane 列表还缺少 pane PID。独立 tmux 对照可以证明夹具中的移动和进程更替，不能补写到 MCP 响应中。未执行跨仓产品联调或用户客户端切换。
 
-| Requirement | Scenario | AT | UT | IT | 风险补充 | 结论 |
-| --- | --- | --- | --- | --- | --- | --- |
-| R-T01 | S-T01 | `case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts` 通过 | `case_01_ut01_*` 4 项通过 | `case_01_it01_real_host_and_mcp_scope_evidence` 通过 | `case_01_risk_event_used_as_command_is_not_executed` 通过 | 流程通过；生产字段缺口见 §3 |
-| R-T02 | S-T02 | `case_02_at_t02_two_servers_swap_and_missing_pid_evidence` 通过 | `case_02_ut02_*` 3 项通过 | `case_02_it02_real_host_and_mcp_field_comparison` 通过 | `case_02_risk_title_is_not_identity` 通过 | 流程通过；MCP 缺 PID 明确标证据不足 |
-| R-T03 | S-T03 | `case_03_at_t03_move_linked_window_and_restart_invalidation` 通过 | `case_03_ut03_*` 3 项通过 | `case_03_it03_real_host_and_mcp_evidence` 通过 | `case_03_risk_reused_identifiers_after_restart_are_stale` 通过 | 流程通过；MCP 无 server 身份字段 |
-| R-T04 | S-T04 | `case_04_at_t04_readonly_two_clients_and_timeout_injection` 通过 | `case_04_ut04_*` 3 项通过 | `case_04_it04_real_host_and_mcp_entry_parity` 通过 | 实际 `tools/call` + 进程审计（同 AT/IT）通过 | 流程通过 |
+## 1. 本轮验证
 
-新增测试：24 个，24 通过，0 失败，0 跳过。
+| 需求 | 验收与集成测试 | 反例和边界 | 结果 |
+| --- | --- | --- | --- |
+| R-T01 | `case_01_at_t01_*`、`case_01_it01_*` | 事件版本、字段类型、PID 范围、主机和 socket 严格匹配、恶意字符串 | 8 通过 |
+| R-T02 | `case_02_at_t02_*`、`case_02_it02_*` | 双 server 同号交换、同名和含冒号标题、缺失 socket、PID 溢出、重复候选 | 6 通过 |
+| R-T03 | `case_03_at_t03_*`、`case_03_it03_*` | 两入口查询移动、链接、断开和复用路径，缺少历史 PID 或历史关系时停止 | 7 通过 |
+| R-T04 | `case_04_at_t04_*`、`case_04_it04_*` | 两个 PTY 客户端、恶意标题、焦点、双入口超时、空审计和额外参数 | 5 通过 |
 
-## 2. 逐单元执行记录（Red → Green → 回归）
+四套用例沿用 `tests/location_*.rs`。复核后将共用隔离环境、进程管理、HTTP 请求和审计提取到 `tests/support/location.rs`。生产源码、配置、依赖、路由及锁文件均未变更。
+
+### 复现条件
+
+- 使用 Unix 环境，安装 tmux 和 Python 3，提供 `xterm-256color` 的 terminfo。原用例在 `TERM=dumb` 时无法连接两个客户端。现在仅在 PTY 子进程设置 TERM，定向复测的父进程仍使用 `TERM=dumb`。
+- 清除继承的 TMUX 与 TMUX_PANE，每轮 Cargo 命令使用独立的 TMUX_TMPDIR。真实夹具为每个环境另建临时 HOME 和 socket 目录。先获取本地真值，再使用隔离 MCP 二进制的两个只读入口进行核对。
+- 每次 HTTP 请求的 15 秒截止包含读取响应体。启动等待和三层列表遍历另有整体截止。连接失败、响应格式错误或外部截止均使测试失败。挂起注入要求两个入口在 10 秒至不足 15 秒间返回服务端超时消息，并分别核对 JSON-RPC 错误码 -32000 和 HTTP 400。
+- 审计覆盖通过测试 PATH 调用的 tmux 与 ssh。逐条保存 JSON argv，检查完整参数、格式串、目标 ID 和调用次数。缺日志、读失败或正例空审计均失败。该方法不提供系统级进程追踪。测试结束回收独立 MCP 进程组、PTY 子进程及本次私有 server。
+
+## 2. 脱敏证据
+
+| 输入变化 | 允许的访问 | 独立真值 | 现有工具输出 | 通过条件 | 不得宣称 |
+| --- | --- | --- | --- | --- | --- |
+| 未知版本、身份残缺、主机或 socket 不符 | 无目标查询 | 授权表只含隔离主机和私有 socket | 无调用 | 被拒绝的探测新增 tmux 调用为 0 | 已验证目标 |
+| 同号跨 server | 仅各自私有环境 | 两边均有 %0，PID 与 socket 不同 | 结构化 ID 一致，缺进程证据 | 交换输入为 NoMatch，本地 MCP 证据为 InsufficientEvidence | ID 一致即可命中 |
+| 移动和 linked window | 白名单列表 | %0 从 @0 移至 @1，随后关联 $0 与 $1 | 两入口均返回当前关系集合 | 去序后与独立真值相等，保留全部关联 | 多候选中自动选一个 |
+| socket 不可达 | 每入口一次 list-sessions | 自有 server 已停止 | 两入口均返回错误 | 无结果、无额外查询 | 自动回退 |
+| 路径复用 | 白名单列表 | 同 socket、新 server PID、复用 %0 | 当前关系可见，缺身份字段 | 独立核验为 StaleIdentity，MCP 单独核验仍为 InsufficientEvidence | 旧目标仍有效 |
+| 挂起、恶意标题 | 每入口一次 list-panes | 两客户端查询前后焦点一致 | 正常列表或服务端超时 | 各阶段两条完整 argv，SSH 审计为空，标记文件不存在 | 超时等于查询成功 |
+
+现有 `src/tmux/parser.rs` 对含冒号标题会截断。本轮保留这一特征测试，标题不参与身份判定。
+
+## 3. 最终回归命令
+
+定向命令中的 `TERM=dumb` 用于回归此前复现的失败。工作区测试包含定向测试，数量不累加。唯一忽略项为既有 `tmux_integration::test_create_and_kill_session`。Cargo 报告既有清单未用依赖警告。
+
+| 命令 | 退出码 | 耗时（秒） | 通过 / 失败 / 忽略 |
+| --- | ---: | ---: | --- |
+| `TERM=dumb cargo test --locked --test location_scope --test location_pane --test location_history --test location_readonly` | 0 | 20.8 | 26 / 0 / 0 |
+| `cargo fmt --all --check` | 0 | 0.27 | — |
+| `cargo check --locked --workspace --all-targets` | 0 | 2.04 | — |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 0 | 1.54 | — |
+| `cargo test --locked --test tmux_integration` | 0 | 0.87 | 4 / 0 / 1 |
+| `cargo test --locked --test protocol_parity` | 0 | 0.95 | 3 / 0 / 0 |
+| `cargo test --locked --test streamable_http` | 0 | 1.61 | 16 / 0 / 0 |
+| `cargo test --locked --workspace` | 0 | 32.26 | 195 / 0 / 1 |
+| `cargo build --release --locked` | 0 | 6.47 | — |
+
+## 4. 首次实施记录（历史资料）
+
+以下保留原实施报告的摘要。首次开发的逐阶段原始日志未随提交保存，无法独立复核 Red、Green 及重构的先后顺序。旧版只给 HTTP 入口注入超时，链接和重启主要依靠独立真值，旧记录中的计数与行为仅适用于当时版本。当前结论以第 1 至 3 节的复测为准。
 
 ### U01 · 识别不可验证的目标主机 (`tests/location_scope.rs`)
 
@@ -51,38 +85,3 @@
 - 结果：5 passed（UT04×3，AT-T04，IT04）。
 - AT-T04：两个真实隔离 tmux 客户端（PTY attach），恶意标题 `evil; touch ... $(touch ...)`；HTTP `/mcp` `tools/call` 与 legacy `/mcp/tools/list-panes` 返回目标集合一致；查询前后焦点字段相等；审计仅 `list-sessions`/`list-windows`/`list-panes`，无 `capture-pane`/`send-keys`/`execute-command`/`ssh`；标记文件未创建。
 - 超时注入：独立 MCP 进程 + 挂起 shim，约 10s 服务端超时（外部 15s 截止内），分类 `Timeout`、不报告命中、焦点不变、审计仅一次 `list-panes`。
-
-## 3. 证据记录表
-
-| 输入变化 | 允许的访问 | 独立真值 | 现有工具输出 | 通过条件 | 不得宣称 |
-| --- | --- | --- | --- | --- | --- |
-| 主机不符 / 缺 host / socket 不同 | 无 | 授权表仅含隔离 host A 与 socket S | 无调用，tmux 审计计数 0 | 判定不可核验且计数 0 | 已核对目标 |
-| 完整输入（同 host 与 socket） | 仅测试环境白名单 | `tmux list-panes -a -F '#{socket_path} #{pid} #{start_time} ...'` | `list-sessions`/`list-windows`/`list-panes` 返回 ID 集合，缺 `server_pid`/`pane_pid` | 可核实字段一致；缺失项单列并标 `InsufficientEvidence` | 缺证据仍命中 |
-| 旧地址重用（移动、linked window、重启复用 socket） | 仅当前已授权查询 | 移动/链接后实时关系、重启前后 PID 与 start_time | 仅返回当前关系；旧快照判 `StaleIdentity` | 旧身份标失效；多重关系全部列出；无默认回退 | 自动切换到新对象 |
-| 缺字段、超时或多候选 | 禁止追加探测其他目标 | 夹具构造缺 PID / 挂起 shim | 错误或 `Timeout`，无命中；焦点前后相等 | 终止，焦点不变，审计白名单 | 查询成功即目标有效 |
-
-### 已知生产字段缺口（未伪造补齐）
-
-- `list-sessions`、`list-windows`、`list-panes` 均不返回 `server_pid`、`start_time`；`list-panes` 不返回 `pane_pid`。因此仅凭当前 MCP 输出无法完成完整身份核验，测试明确归类为 `InsufficientEvidence`，独立真值仅用于测试内核对。
-- `src/tmux/parser.rs` 按 `:` 分割 pane 行，含冒号标题会被截断；测试验证身份判定只依赖结构化 ID，不受标题影响。
-- 服务端默认命令超时为 10 秒；测试每个探测使用 15 秒外部截止。
-- 真实产品跨仓库联调与客户端切换按计划不在本轮执行；AT/IT 已使用真实隔离 tmux server、真实 MCP 二进制与真实 PTY 客户端，未触碰用户默认 socket。
-
-## 4. 执行命令与结果
-
-| 命令 | 结果 |
-| --- | --- |
-| `git rev-parse HEAD` | `74b010dc1673bb1ce4459ccaa56f9cafa0b102a8`（一致） |
-| `cargo test --test location_scope` | 7 passed, 0 failed |
-| `cargo test --test location_pane` | 6 passed, 0 failed |
-| `cargo test --test location_history` | 6 passed, 0 failed |
-| `cargo test --test location_readonly` | 5 passed, 0 failed |
-| `cargo fmt --all --check` | 通过 |
-| `cargo check --workspace --all-targets` | 通过（仅既有 manifest 未用依赖 warning） |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过（仅既有 manifest 未用依赖 warning） |
-| `cargo test --workspace` | 193 passed, 0 failed, 1 ignored（既有 `tmux_integration::test_create_and_kill_session` 的 `#[ignore]`） |
-| `cargo test --test tmux_integration` | 4 passed, 1 ignored（同上既有） |
-| `cargo test --test protocol_parity` | 3 passed, 0 failed |
-| `cargo test --test streamable_http` | 16 passed, 0 failed |
-| `cargo build --release --locked` | 成功，锁文件未变化 |
-| `git status --short` | 仅计划内新增：`docs/plans/02-pane-location-plan.md`（原有未跟踪）、4 个测试文件、本结果文档 |

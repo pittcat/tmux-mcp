@@ -3,23 +3,11 @@
 //! Read-only verification of historical pane snapshots against the live tmux
 //! relation graph. Production code is untouched.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
+#[path = "support/location.rs"]
+pub mod fixture;
+use fixture::*;
 use serde_json::{json, Value};
-use tempfile::TempDir;
-use tokio::process::{Child, Command};
-use tokio::time::{sleep, timeout};
-
-const DEADLINE: Duration = Duration::from_secs(15);
-const PROTOCOL_VERSION: &str = "2025-03-26";
-
-// ---------------------------------------------------------------------------
-// Test-internal read-only decision logic (no production changes).
-// ---------------------------------------------------------------------------
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Relation {
@@ -79,6 +67,13 @@ fn evaluate_history(
     let Some(server_start_time) = current.server_start_time else {
         return HistoryVerdict::InsufficientEvidence("missing server identity evidence");
     };
+    if old.socket.is_empty()
+        || current.socket.is_empty()
+        || old.server_pid == 0
+        || old.server_start_time == 0
+    {
+        return HistoryVerdict::InsufficientEvidence("incomplete server identity");
+    }
     if server_pid != old.server_pid
         || server_start_time != old.server_start_time
         || current.socket != old.socket
@@ -94,12 +89,23 @@ fn evaluate_history(
     if live.is_empty() {
         return HistoryVerdict::Unmatched;
     }
-    let old_pane_pid = old.pane_pids.get(target_pane).copied();
-    let live_pane_pid = current.pane_pids.get(target_pane).copied();
+    let old_pane_pid = old
+        .pane_pids
+        .get(target_pane)
+        .copied()
+        .filter(|pid| *pid > 0);
+    let live_pane_pid = current
+        .pane_pids
+        .get(target_pane)
+        .copied()
+        .filter(|pid| *pid > 0);
     if live_pane_pid.is_none() {
         return HistoryVerdict::InsufficientEvidence("missing pane_pid in MCP result");
     }
-    if old_pane_pid.is_some() && old_pane_pid != live_pane_pid {
+    if old_pane_pid.is_none() || !old.relations.iter().any(|r| r.pane_id == target_pane) {
+        return HistoryVerdict::InsufficientEvidence("missing historical pane identity");
+    }
+    if old_pane_pid != live_pane_pid {
         return HistoryVerdict::StaleIdentity("pane pid conflict");
     }
     let old_relations: Vec<Relation> = sorted_relations(
@@ -145,107 +151,7 @@ fn parse_truth(output: &str) -> (String, u32, u64, Vec<Relation>, BTreeMap<Strin
 // Isolated environment and MCP process helpers.
 // ---------------------------------------------------------------------------
 
-fn real_tmux() -> String {
-    for candidate in [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/usr/bin/tmux",
-    ] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    let out = std::process::Command::new("bash")
-        .args(["-c", "command -v tmux"])
-        .output()
-        .expect("locate tmux via bash");
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(
-        !path.is_empty(),
-        "tmux must be installed for location_history tests"
-    );
-    path
-}
-
-fn current_uid() -> String {
-    let out = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .expect("run id -u");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-struct IsolatedEnv {
-    _tmp: TempDir,
-    root: PathBuf,
-    home: PathBuf,
-    tmux_tmpdir: PathBuf,
-    socket: PathBuf,
-    real_tmux: String,
-}
-
 impl IsolatedEnv {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("create temp dir");
-        let root = fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
-        let home = root.join("home");
-        let tmux_tmpdir = root.join("tmux");
-        fs::create_dir_all(&home).expect("create home");
-        fs::create_dir_all(&tmux_tmpdir).expect("create tmux tmpdir");
-        let socket = tmux_tmpdir
-            .join(format!("tmux-{}", current_uid()))
-            .join("default");
-        Self {
-            _tmp: tmp,
-            root,
-            home,
-            tmux_tmpdir,
-            socket,
-            real_tmux: real_tmux(),
-        }
-    }
-
-    fn tmux_cmd(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(&self.real_tmux);
-        cmd.args(args)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .env("SHELL", "/bin/sh")
-            .stdin(Stdio::null());
-        cmd
-    }
-
-    async fn tmux(&self, args: &[&str]) -> Result<String, String> {
-        let out = run_with_deadline(self.tmux_cmd(args)).await?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(format!(
-                "tmux {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        }
-    }
-
-    async fn start_server(&self, session: &str) -> Result<(), String> {
-        self.tmux(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            session,
-            "-x",
-            "100",
-            "-y",
-            "30",
-        ])
-        .await
-        .map(|_| ())
-    }
-
     async fn truth(
         &self,
     ) -> Result<(String, u32, u64, Vec<Relation>, BTreeMap<String, u32>), String> {
@@ -272,142 +178,10 @@ impl IsolatedEnv {
     }
 
     async fn kill_own_server(&self) {
-        let _ = self.tmux(&["kill-server"]).await;
+        self.tmux(&["kill-server"])
+            .await
+            .expect("stop private server");
     }
-}
-
-impl Drop for IsolatedEnv {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new(&self.real_tmux)
-            .arg("kill-server")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("HOME", &self.home)
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
-            .output();
-    }
-}
-
-fn write_audit_shim(env: &IsolatedEnv) -> (PathBuf, PathBuf) {
-    let shim_dir = env.root.join("shim");
-    fs::create_dir_all(&shim_dir).expect("create shim dir");
-    let log = env.root.join("tmux-argv.log");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-        log.display(),
-        env.real_tmux
-    );
-    let shim = shim_dir.join("tmux");
-    fs::write(&shim, script).expect("write tmux shim");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-    }
-    (shim_dir, log)
-}
-
-async fn run_with_deadline(mut cmd: Command) -> Result<std::process::Output, String> {
-    cmd.kill_on_drop(true);
-    match timeout(DEADLINE, cmd.output()).await {
-        Ok(Ok(out)) => Ok(out),
-        Ok(Err(e)) => Err(format!("spawn failed: {e}")),
-        Err(_) => Err("probe deadline exceeded (15s)".to_string()),
-    }
-}
-
-struct IsolatedMcp {
-    child: Child,
-    base_url: String,
-}
-
-impl Drop for IsolatedMcp {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-async fn spawn_mcp(env: &IsolatedEnv, shim_dir: &Path) -> IsolatedMcp {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-
-    let path = format!(
-        "{}:{}",
-        shim_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tmux-mcp-server"));
-    cmd.env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .env("HOME", &env.home)
-        .env("TMUX_TMPDIR", &env.tmux_tmpdir)
-        .env("SHELL", "/bin/sh")
-        .env("PATH", path)
-        .env("TMUX_MCP_BIND_ADDR", format!("127.0.0.1:{port}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let child = cmd.spawn().expect("spawn tmux-mcp-server");
-    let base_url = format!("http://127.0.0.1:{port}");
-    wait_ready(&base_url).await;
-    IsolatedMcp { child, base_url }
-}
-
-async fn wait_ready(base_url: &str) {
-    let client = reqwest::Client::new();
-    for _ in 0..150 {
-        if let Ok(Ok(resp)) = timeout(
-            Duration::from_millis(500),
-            client.get(format!("{base_url}/mcp/tools")).send(),
-        )
-        .await
-        {
-            if resp.status().is_success() {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("tmux-mcp-server did not become ready at {base_url}");
-}
-
-async fn rpc(base_url: &str, id: u64, method: &str, params: Value) -> Value {
-    let client = reqwest::Client::new();
-    let response = timeout(
-        DEADLINE,
-        client
-            .post(format!("{base_url}/mcp"))
-            .header("Content-Type", "application/json")
-            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params
-            }))
-            .send(),
-    )
-    .await
-    .expect("rpc deadline")
-    .expect("rpc request");
-    response.json::<Value>().await.expect("rpc json")
-}
-
-async fn mcp_call_tool_json(base_url: &str, name: &str, arguments: Value) -> Vec<Value> {
-    let body = rpc(
-        base_url,
-        10,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    )
-    .await;
-    let text = body["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing tool text for {name}: {body}"));
-    serde_json::from_str::<Vec<Value>>(text).unwrap_or_else(|e| panic!("parse {name}: {e}: {text}"))
 }
 
 struct McpLayers {
@@ -417,7 +191,12 @@ struct McpLayers {
     relations: Vec<Relation>,
 }
 
-async fn query_mcp_layers(mcp: &IsolatedMcp) -> McpLayers {
+async fn query_mcp_layers(mcp: &IsolatedMcp, entry: Entry) -> McpLayers {
+    tokio::time::timeout(DEADLINE, read_layers(mcp, entry))
+        .await
+        .expect("layer probe deadline")
+}
+async fn read_layers(mcp: &IsolatedMcp, entry: Entry) -> McpLayers {
     let init = rpc(
         &mcp.base_url,
         1,
@@ -430,24 +209,33 @@ async fn query_mcp_layers(mcp: &IsolatedMcp) -> McpLayers {
     )
     .await;
     assert_eq!(init["result"]["serverInfo"]["name"], "tmux-mcp-server");
-    let sessions = mcp_call_tool_json(&mcp.base_url, "list-sessions", json!({})).await;
+    let tools = rpc(&mcp.base_url, 2, "tools/list", json!({})).await;
+    for name in ["list-sessions", "list-windows", "list-panes"] {
+        assert!(tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == name));
+    }
+    let sessions = entry.rows(mcp, "list-sessions", json!({})).await;
     let mut windows_by_session = BTreeMap::new();
     let mut panes_by_window = BTreeMap::new();
     let mut relations = Vec::new();
     for session in &sessions {
         let session_id = session["id"].as_str().expect("session id").to_string();
-        let windows = mcp_call_tool_json(
-            &mcp.base_url,
-            "list-windows",
-            json!({"sessionId": session_id}),
-        )
-        .await;
+        assert!(valid_id('$', &session_id));
+        let windows = entry
+            .rows(mcp, "list-windows", json!({"sessionId": session_id}))
+            .await;
         for window in &windows {
             let window_id = window["id"].as_str().expect("window id").to_string();
-            let panes =
-                mcp_call_tool_json(&mcp.base_url, "list-panes", json!({"windowId": window_id}))
-                    .await;
+            assert!(valid_id('@', &window_id));
+            assert_eq!(window["session_id"], session_id);
+            let panes = entry
+                .rows(mcp, "list-panes", json!({"windowId": window_id}))
+                .await;
             for pane in &panes {
+                assert_eq!(pane["window_id"], window_id);
                 relations.push(Relation {
                     session_id: session_id.clone(),
                     window_id: window_id.clone(),
@@ -492,6 +280,38 @@ fn sample_snapshot() -> HistorySnapshot {
             pane_id: "%0".to_string(),
         }],
         pane_pids: BTreeMap::from([("%0".to_string(), 402)]),
+    }
+}
+
+#[test]
+fn case_03_ut03_incomplete_history_cannot_match() {
+    let old = sample_snapshot();
+    let current = CurrentState {
+        socket: old.socket.clone(),
+        server_pid: Some(old.server_pid),
+        server_start_time: Some(old.server_start_time),
+        relations: old.relations.clone(),
+        pane_pids: old.pane_pids.clone(),
+        read_error: None,
+    };
+    for partial in [
+        HistorySnapshot {
+            pane_pids: BTreeMap::new(),
+            ..old.clone()
+        },
+        HistorySnapshot {
+            relations: vec![],
+            ..old.clone()
+        },
+        HistorySnapshot {
+            socket: String::new(),
+            ..old.clone()
+        },
+    ] {
+        assert!(matches!(
+            evaluate_history(&partial, &current, "%0"),
+            HistoryVerdict::InsufficientEvidence(_)
+        ));
     }
 }
 
@@ -596,6 +416,57 @@ fn case_03_ut03_pid_conflict_is_rejected() {
 // AT-T03 · move, linked window, restart with reused socket path.
 // ---------------------------------------------------------------------------
 
+// Exercise both U04 transports against the same U03 snapshot. Keep the two
+// verdicts separate: the server identity is only observable via direct tmux.
+async fn compare_entries(mcp: &IsolatedMcp, old: &HistorySnapshot, truth: &CurrentState) {
+    for entry in [Entry::Rpc, Entry::Legacy] {
+        let before = audit(&mcp.dir).len();
+        let layers = query_mcp_layers(mcp, entry).await;
+        let count = 1
+            + layers.sessions.len()
+            + layers
+                .windows_by_session
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
+        assert_eq!(audit(&mcp.dir).len(), before + count);
+        assert_eq!(layers.relations, truth.relations);
+        assert!(layers
+            .sessions
+            .iter()
+            .all(|r| r.get("server_pid").is_none() && r.get("start_time").is_none()));
+        assert!(layers
+            .windows_by_session
+            .values()
+            .flatten()
+            .all(|r| r.get("server_pid").is_none()));
+        assert!(layers
+            .panes_by_window
+            .values()
+            .flatten()
+            .all(|r| r.get("server_pid").is_none() && r.get("pane_pid").is_none()));
+        let observed = current_from_mcp(layers.relations);
+        assert!(matches!(
+            evaluate_history(old, &observed, "%0"),
+            HistoryVerdict::InsufficientEvidence(_)
+        ));
+        // A negative identity check is conclusive even when the entry reuses %0.
+        // A live tmux relation alone cannot establish an MCP identity.
+        let verdict = match evaluate_history(old, truth, "%0") {
+            HistoryVerdict::Live { .. } => evaluate_history(old, &observed, "%0"),
+            other => other,
+        };
+        if truth.server_pid != Some(old.server_pid) {
+            assert_eq!(
+                verdict,
+                HistoryVerdict::StaleIdentity("server identity changed")
+            );
+        } else {
+            assert!(matches!(verdict, HistoryVerdict::InsufficientEvidence(_)));
+        }
+    }
+}
+
 #[tokio::test]
 async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
     let env = IsolatedEnv::new();
@@ -608,6 +479,7 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
     assert_eq!(old.socket, env.socket.display().to_string());
     assert!(old.server_start_time > 0);
 
+    let mcp = spawn_mcp(&env, &env.shims("dual", false)).await;
     // Move %0 from @0 into @1 (split @1 first to get a target pane).
     let split = env
         .tmux(&["split-window", "-h", "-t", "@1", "-P", "-F", "#{pane_id}"])
@@ -616,17 +488,18 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
     env.tmux(&["join-pane", "-s", "%0", "-t", &split])
         .await
         .expect("move pane %0");
-    let (_, moved_pid, _, moved_relations, moved_pids) =
+    let (moved_socket, moved_pid, moved_start, moved_relations, moved_pids) =
         env.truth().await.expect("truth after move");
     assert_eq!(moved_pid, old.server_pid);
     let current = CurrentState {
-        socket: old.socket.clone(),
+        socket: moved_socket,
         server_pid: Some(moved_pid),
-        server_start_time: Some(old.server_start_time),
+        server_start_time: Some(moved_start),
         relations: sorted_relations(moved_relations.clone()),
         pane_pids: moved_pids.clone(),
         read_error: None,
     };
+    compare_entries(&mcp, &old, &current).await;
     match evaluate_history(&old, &current, "%0") {
         HistoryVerdict::Live { relations, moved } => {
             assert!(moved, "pane moved from @0 to @1");
@@ -659,16 +532,17 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
     env.tmux(&["link-window", "-s", "sample:@1", "-t", "sample2:1"])
         .await
         .expect("link window");
-    let (_, linked_pid, _, linked_relations, linked_pids) =
+    let (linked_socket, linked_pid, linked_start, linked_relations, linked_pids) =
         env.truth().await.expect("truth after link");
     let linked_current = CurrentState {
-        socket: old.socket.clone(),
+        socket: linked_socket,
         server_pid: Some(linked_pid),
-        server_start_time: Some(old.server_start_time),
+        server_start_time: Some(linked_start),
         relations: sorted_relations(linked_relations),
         pane_pids: linked_pids,
         read_error: None,
     };
+    compare_entries(&mcp, &old, &linked_current).await;
     match evaluate_history(&old, &linked_current, "%0") {
         HistoryVerdict::Live { relations, moved } => {
             assert!(moved);
@@ -704,23 +578,40 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
 
     // Terminate own server and reuse the same socket path.
     let before_restart_pid = linked_pid;
-    let before_restart_creation = old.server_start_time;
+
     env.kill_own_server().await;
+    for entry in [Entry::Rpc, Entry::Legacy] {
+        let baseline = audit(&mcp.dir).len();
+        let body = entry.call(&mcp, "list-sessions", json!({})).await;
+        assert!(body.get("result").is_none(), "{body}");
+        let message = body["error"]["message"].as_str().expect("socket error");
+        match entry {
+            Entry::Rpc => assert_eq!(body["error"]["code"], -32000),
+            Entry::Legacy => assert!(matches!(body["error"]["code"].as_u64(), Some(500 | 503))),
+        }
+        assert!(
+            message.contains("not running")
+                || message.contains("No such file")
+                || message == "Internal server error",
+            "{body}"
+        );
+        let calls = audit(&mcp.dir);
+        assert_eq!(calls.len(), baseline + 1);
+        assert_eq!(calls[baseline][0], "list-sessions");
+    }
     env.start_server("sample")
         .await
         .expect("restart tmux server");
-    let (_, new_pid, new_creation, new_relations, new_pids) =
+    let (new_socket, new_pid, new_creation, new_relations, new_pids) =
         env.truth().await.expect("truth after restart");
     assert_ne!(
         new_pid, before_restart_pid,
         "server PID must change on restart"
     );
-    assert!(
-        new_creation != before_restart_creation || new_pid != before_restart_pid,
-        "creation record must distinguish restarted server"
-    );
+    assert!(new_creation > 0);
+    assert_eq!(new_socket, old.socket);
     let restarted = CurrentState {
-        socket: old.socket.clone(),
+        socket: new_socket,
         server_pid: Some(new_pid),
         server_start_time: Some(new_creation),
         relations: sorted_relations(new_relations.clone()),
@@ -736,6 +627,7 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
         HistoryVerdict::StaleIdentity("server identity changed"),
         "old server record must be stale on reused path, never matched by ids/name"
     );
+    compare_entries(&mcp, &old, &restarted).await;
     // Unmatched target after restart must never fall back to a live match.
     assert!(
         !matches!(
@@ -758,10 +650,10 @@ async fn case_03_it03_real_host_and_mcp_evidence() {
         .await
         .expect("create second window");
     let old = env.snapshot().await.expect("old snapshot");
-    let (shim_dir, _) = write_audit_shim(&env);
+    let shim_dir = env.shims("history", false);
     let mcp = spawn_mcp(&env, &shim_dir).await;
 
-    let before = query_mcp_layers(&mcp).await;
+    let before = query_mcp_layers(&mcp, Entry::Rpc).await;
     let truth_before = env.truth().await.expect("truth before");
     assert_eq!(before.sessions.len(), 1);
     assert_eq!(
@@ -796,7 +688,7 @@ async fn case_03_it03_real_host_and_mcp_evidence() {
     env.tmux(&["join-pane", "-s", "%0", "-t", &split])
         .await
         .expect("move pane");
-    let after = query_mcp_layers(&mcp).await;
+    let after = query_mcp_layers(&mcp, Entry::Rpc).await;
     let truth_after = env.truth().await.expect("truth after");
     assert_eq!(
         after.relations,
@@ -804,7 +696,7 @@ async fn case_03_it03_real_host_and_mcp_evidence() {
         "MCP relation graph equals independent truth after move"
     );
     let truth_current = CurrentState {
-        socket: old.socket.clone(),
+        socket: truth_after.0,
         server_pid: Some(truth_after.1),
         server_start_time: Some(truth_after.2),
         relations: sorted_relations(truth_after.3.clone()),
