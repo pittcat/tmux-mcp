@@ -583,12 +583,23 @@ async fn case_03_at_t03_move_linked_window_and_restart_invalidation() {
     for entry in [Entry::Rpc, Entry::Legacy] {
         let baseline = audit(&mcp.dir).len();
         let body = entry.call(&mcp, "list-sessions", json!({})).await;
-        assert!(body.get("result").is_none(), "{body}");
-        let message = body["error"]["message"].as_str().expect("socket error");
-        match entry {
-            Entry::Rpc => assert_eq!(body["error"]["code"], -32000),
-            Entry::Legacy => assert!(matches!(body["error"]["code"].as_u64(), Some(500 | 503))),
-        }
+        let message = match entry {
+            Entry::Rpc => {
+                assert_eq!(body["result"]["isError"], true, "{body}");
+                body["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("tool error text")
+                    .to_string()
+            }
+            Entry::Legacy => {
+                assert!(body.get("result").is_none(), "{body}");
+                assert!(matches!(body["error"]["code"].as_u64(), Some(500 | 503)));
+                body["error"]["message"]
+                    .as_str()
+                    .expect("socket error")
+                    .to_string()
+            }
+        };
         assert!(
             message.contains("not running")
                 || message.contains("No such file")

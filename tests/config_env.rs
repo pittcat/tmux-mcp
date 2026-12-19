@@ -142,3 +142,172 @@ fn test_all_env_vars_together() {
     assert_eq!(config.max_commands, 2000);
     assert_eq!(config.command_ttl_seconds, 1200);
 }
+
+use tmux_mcp_server::mcp::toolset::Toolset;
+use tmux_mcp_server::tmux::client::TmuxSocket;
+
+fn clear_agent_env(guard: &mut EnvGuard) {
+    for key in [
+        "TMUX_MCP_WAIT_MAX_SECONDS",
+        "TMUX_MCP_MAX_RESPONSE_BYTES",
+        "TMUX_MCP_SOCKET",
+        "TMUX_MCP_SOCKET_PATH",
+        "TMUX_MCP_TMUX_BIN",
+        "TMUX_MCP_TOOLSETS",
+        "TMUX_MCP_TOOLS",
+        "TMUX_MCP_EXCLUDE_TOOLS",
+        "TMUX_MCP_SUPPRESS_HISTORY",
+        "TMUX_MCP_SHELL",
+    ] {
+        guard.remove(key);
+    }
+}
+
+#[test]
+#[serial]
+fn test_agent_defaults() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert_eq!(config.wait_max_seconds, 30.0);
+    assert_eq!(config.max_response_bytes, 131072);
+    assert!(config.socket_name.is_none());
+    assert!(config.socket_path.is_none());
+    assert_eq!(config.tmux_bin, "tmux");
+    assert_eq!(
+        config.toolsets,
+        std::collections::BTreeSet::from([Toolset::Inspect, Toolset::Manage, Toolset::Execute])
+    );
+    assert!(config.tools.is_empty());
+    assert!(config.exclude_tools.is_empty());
+    assert!(config.suppress_history);
+    assert!(config.is_tool_enabled("list-sessions", Toolset::Inspect));
+    assert!(!config.is_tool_enabled("kill-pane", Toolset::Teardown));
+}
+
+#[test]
+#[serial]
+fn test_wait_ceiling_clamp_fallback_and_response_bytes() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    guard.set("TMUX_MCP_WAIT_MAX_SECONDS", "999");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .wait_max_seconds,
+        120.0
+    );
+    guard.set("TMUX_MCP_WAIT_MAX_SECONDS", "0.1");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .wait_max_seconds,
+        1.0
+    );
+    guard.set("TMUX_MCP_WAIT_MAX_SECONDS", "not-a-number");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .wait_max_seconds,
+        30.0
+    );
+    guard.set("TMUX_MCP_MAX_RESPONSE_BYTES", "0");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .max_response_bytes,
+        131072
+    );
+    guard.set("TMUX_MCP_MAX_RESPONSE_BYTES", "4096");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .max_response_bytes,
+        4096
+    );
+}
+
+#[test]
+#[serial]
+fn test_socket_and_tmux_bin_resolution() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    guard.set("TMUX_MCP_SOCKET", "alpha");
+    guard.set("TMUX_MCP_TMUX_BIN", "/opt/bin/tmux");
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert_eq!(config.tmux_bin, "/opt/bin/tmux");
+    assert_eq!(
+        config.resolve_target(None).socket,
+        Some(TmuxSocket::Name("alpha".to_string()))
+    );
+    guard.set("TMUX_MCP_SOCKET_PATH", "/tmp/custom.sock");
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert_eq!(
+        config.resolve_target(None).socket,
+        Some(TmuxSocket::Path("/tmp/custom.sock".to_string()))
+    );
+    assert_eq!(
+        config.resolve_target(Some("beta")).socket,
+        Some(TmuxSocket::Name("beta".to_string()))
+    );
+}
+
+#[test]
+#[serial]
+fn test_toolset_and_tool_filters() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    guard.set("TMUX_MCP_TOOLSETS", "inspect,teardown");
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert!(config.is_tool_enabled("kill-pane", Toolset::Teardown));
+    assert!(!config.is_tool_enabled("run-command", Toolset::Execute));
+
+    guard.set("TMUX_MCP_TOOLS", "run-command");
+    guard.set("TMUX_MCP_EXCLUDE_TOOLS", "kill-pane");
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert!(config.is_tool_enabled("run-command", Toolset::Execute));
+    assert!(!config.is_tool_enabled("kill-pane", Toolset::Teardown));
+
+    guard.set("TMUX_MCP_TOOLSETS", "");
+    let config = tmux_mcp_server::config::Config::from_env().unwrap();
+    assert!(config.toolsets.is_empty());
+    assert!(config.is_tool_enabled("run-command", Toolset::Execute));
+
+    guard.set("TMUX_MCP_TOOLSETS", "bogus");
+    assert!(tmux_mcp_server::config::Config::from_env().is_err());
+    guard.set("TMUX_MCP_TOOLSETS", "inspect");
+    guard.set("TMUX_MCP_TOOLS", "not-a-tool");
+    assert!(tmux_mcp_server::config::Config::from_env().is_err());
+    guard.set("TMUX_MCP_TOOLS", "");
+    guard.set("TMUX_MCP_EXCLUDE_TOOLS", "not-a-tool");
+    assert!(tmux_mcp_server::config::Config::from_env().is_err());
+}
+
+#[test]
+#[serial]
+fn test_history_and_shell_env() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    guard.set("TMUX_MCP_SUPPRESS_HISTORY", "0");
+    assert!(
+        !tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .suppress_history
+    );
+    guard.set("TMUX_MCP_SUPPRESS_HISTORY", "1");
+    assert!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .suppress_history
+    );
+    guard.set("TMUX_MCP_SUPPRESS_HISTORY", "true");
+    assert!(tmux_mcp_server::config::Config::from_env().is_err());
+    guard.set("TMUX_MCP_SUPPRESS_HISTORY", "0");
+    guard.set("TMUX_MCP_SHELL", "fish");
+    assert_eq!(
+        tmux_mcp_server::config::Config::from_env()
+            .unwrap()
+            .shell_type,
+        tmux_mcp_server::tmux::models::ShellType::Fish
+    );
+}

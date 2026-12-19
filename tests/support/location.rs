@@ -198,9 +198,9 @@ pub fn audit(dir: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 pub const SESSIONS: &str =
-    "#{session_id}:#{session_name}:#{?session_attached,1,0}:#{session_windows}";
-pub const WINDOWS: &str = "#{window_id}:#{window_name}:#{?window_active,1,0}";
-pub const PANES: &str = "#{pane_id}:#{pane_title}:#{?pane_active,1,0}";
+    "#{session_id}␞#{?session_attached,1,0}␞#{session_windows}␞#{session_name}";
+pub const WINDOWS: &str = "#{window_id}␞#{?window_active,1,0}␞#{window_name}";
+pub const PANES: &str = "#{pane_id}␞#{?pane_active,1,0}␞#{pane_title}";
 pub fn allowed(argv: &[String]) -> bool {
     match argv {
         [cmd, flag, fmt] => cmd == "list-sessions" && flag == "-F" && fmt == SESSIONS,

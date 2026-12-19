@@ -1,4 +1,10 @@
+pub mod capture_since;
+pub mod client;
 pub mod command;
+pub mod history;
 pub mod models;
+pub mod pane_state;
 pub mod parser;
+pub mod safety;
 pub mod service;
+pub mod wait;

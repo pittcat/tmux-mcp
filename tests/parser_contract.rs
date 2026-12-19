@@ -27,13 +27,21 @@ fn test_parse_sessions_malformed_line() {
 
 #[test]
 fn test_parse_sessions_valid() {
-    let output = "$0:session1:1:3\n$1:session2:0:1";
+    let output = "$0␞1␞3␞session1\n$1␞0␞1␞session2";
     let sessions = parser::parse_sessions(output);
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0].id, "$0");
     assert_eq!(sessions[0].name, "session1");
     assert!(sessions[0].attached);
     assert_eq!(sessions[0].windows, 3);
+}
+
+#[test]
+fn test_parse_sessions_colon_in_name() {
+    let output = "$0␞1␞2␞dev:one";
+    let sessions = parser::parse_sessions(output);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].name, "dev:one");
 }
 
 #[test]
@@ -59,7 +67,7 @@ fn test_parse_panes_empty_output() {
 
 #[test]
 fn test_parse_pane_valid_control_mode() {
-    let output = "%begin 1 2 1\n%4:title4:1:@2\n%end 1 2 1";
+    let output = "%begin 1 2 1\n%4␞1␞title4␞@2\n%end 1 2 1";
     let pane = parser::parse_pane(output).unwrap();
     assert_eq!(pane.id, "%4");
     assert_eq!(pane.title, "title4");

@@ -62,6 +62,17 @@ fn parse_targets(rows: &[Value]) -> Option<Vec<PaneTarget>> {
 }
 
 fn rpc_body_to_outcome(body: &Value) -> QueryOutcome {
+    if body.pointer("/result/isError").and_then(|v| v.as_bool()) == Some(true) {
+        let message = body
+            .pointer("/result/content/0/text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        if message == "tmux command timed out after 10 seconds" {
+            return QueryOutcome::Timeout(message);
+        }
+        return QueryOutcome::Unavailable(message);
+    }
     if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
         let message = err["message"].as_str().unwrap_or("").to_string();
         if message == "tmux command timed out after 10 seconds" {
@@ -406,13 +417,10 @@ async fn case_04_at_t04_readonly_two_clients_and_timeout_injection() {
                 (Duration::from_secs(10)..DEADLINE).contains(&elapsed),
                 "{entry:?}: {elapsed:?}"
             );
-            assert_eq!(
-                body["error"]["code"],
-                match entry {
-                    Entry::Rpc => -32000,
-                    Entry::Legacy => 400,
-                }
-            );
+            match entry {
+                Entry::Rpc => assert_eq!(body["result"]["isError"], true, "{body}"),
+                Entry::Legacy => assert_eq!(body["error"]["code"], 400, "{body}"),
+            }
             assert!(
                 matches!(rpc_body_to_outcome(&body), QueryOutcome::Timeout(_)),
                 "{body}"

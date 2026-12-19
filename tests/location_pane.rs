@@ -611,8 +611,8 @@ async fn case_02_at_t02_two_servers_swap_and_missing_pid_evidence() {
     let layers_b2 = query_layers(&mcp_b).await;
     let obs_a2 = layers_a2.observations;
     let obs_b2 = layers_b2.observations;
-    assert_eq!(obs_a2[0].title.as_deref(), Some("same"));
-    assert_eq!(obs_b2[0].title.as_deref(), Some("same"));
+    assert_eq!(obs_a2[0].title.as_deref(), Some("same:title;id"));
+    assert_eq!(obs_b2[0].title.as_deref(), Some("same:title;id"));
     assert_eq!(
         evaluate_pane(&location_a, &truth_a, &obs_a2),
         PaneVerdict::InsufficientEvidence("missing server_pid or pane_pid in MCP result")

@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod limits;
 pub mod logging;
 pub mod mcp;
 pub mod state;

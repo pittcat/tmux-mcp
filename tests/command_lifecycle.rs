@@ -179,5 +179,6 @@ fn create_pending_execution(command: &str) -> CommandExecution {
         result: None,
         exit_code: None,
         raw_mode: false,
+        target: Default::default(),
     }
 }

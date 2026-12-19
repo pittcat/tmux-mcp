@@ -1,6 +1,17 @@
 use crate::error::{Result, TmuxMcpError};
 use crate::tmux::models::{TmuxPane, TmuxSession, TmuxWindow};
 
+pub const FIELD_SEP: char = '\u{241E}';
+
+pub const SESSIONS_FORMAT: &str =
+    "#{session_id}␞#{?session_attached,1,0}␞#{session_windows}␞#{session_name}";
+pub const WINDOWS_FORMAT: &str = "#{window_id}␞#{?window_active,1,0}␞#{window_name}";
+pub const PANES_FORMAT: &str = "#{pane_id}␞#{?pane_active,1,0}␞#{pane_title}";
+pub const GLOBAL_WINDOWS_FORMAT: &str =
+    "#{window_id}␞#{?window_active,1,0}␞#{window_name}␞#{session_id}";
+pub const GLOBAL_PANES_FORMAT: &str = "#{pane_id}␞#{?pane_active,1,0}␞#{pane_title}␞#{window_id}";
+pub const SPLIT_PANE_FORMAT: &str = "#{pane_id}␞#{?pane_active,1,0}␞#{pane_title}␞#{window_id}";
+
 pub fn parse_sessions(output: &str) -> Vec<TmuxSession> {
     if output.trim().is_empty() {
         return vec![];
@@ -10,17 +21,17 @@ pub fn parse_sessions(output: &str) -> Vec<TmuxSession> {
         .lines()
         .filter(|line| !line.is_empty())
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 4 {
-                Some(TmuxSession {
-                    id: parts[0].to_string(),
-                    name: parts[1].to_string(),
-                    attached: parts[2] == "1",
-                    windows: parts[3].parse().unwrap_or(0),
-                })
-            } else {
-                None
-            }
+            let mut parts = line.splitn(4, FIELD_SEP);
+            let id = parts.next()?;
+            let attached = parts.next()?;
+            let windows = parts.next()?;
+            let name = parts.next()?;
+            Some(TmuxSession {
+                id: id.to_string(),
+                name: name.to_string(),
+                attached: attached == "1",
+                windows: windows.parse().unwrap_or(0),
+            })
         })
         .collect()
 }
@@ -35,17 +46,40 @@ pub fn parse_windows(output: &str, session_id: &str) -> Vec<TmuxWindow> {
         .lines()
         .filter(|line| !line.is_empty())
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 3 {
-                Some(TmuxWindow {
-                    id: parts[0].to_string(),
-                    name: parts[1].to_string(),
-                    active: parts[2] == "1",
-                    session_id: session_id_owned.clone(),
-                })
-            } else {
-                None
-            }
+            let mut parts = line.splitn(3, FIELD_SEP);
+            let id = parts.next()?;
+            let active = parts.next()?;
+            let name = parts.next()?;
+            Some(TmuxWindow {
+                id: id.to_string(),
+                name: name.to_string(),
+                active: active == "1",
+                session_id: session_id_owned.clone(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_windows_all(output: &str) -> Vec<TmuxWindow> {
+    if output.trim().is_empty() {
+        return vec![];
+    }
+
+    output
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, FIELD_SEP);
+            let id = parts.next()?;
+            let active = parts.next()?;
+            let name = parts.next()?;
+            let session_id = parts.next()?;
+            Some(TmuxWindow {
+                id: id.to_string(),
+                name: name.to_string(),
+                active: active == "1",
+                session_id: session_id.to_string(),
+            })
         })
         .collect()
 }
@@ -60,17 +94,40 @@ pub fn parse_panes(output: &str, window_id: &str) -> Vec<TmuxPane> {
         .lines()
         .filter(|line| !line.is_empty())
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 3 {
-                Some(TmuxPane {
-                    id: parts[0].to_string(),
-                    title: parts[1].to_string(),
-                    active: parts[2] == "1",
-                    window_id: window_id_owned.clone(),
-                })
-            } else {
-                None
-            }
+            let mut parts = line.splitn(3, FIELD_SEP);
+            let id = parts.next()?;
+            let active = parts.next()?;
+            let title = parts.next()?;
+            Some(TmuxPane {
+                id: id.to_string(),
+                title: title.to_string(),
+                active: active == "1",
+                window_id: window_id_owned.clone(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_panes_all(output: &str) -> Vec<TmuxPane> {
+    if output.trim().is_empty() {
+        return vec![];
+    }
+
+    output
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, FIELD_SEP);
+            let id = parts.next()?;
+            let active = parts.next()?;
+            let title = parts.next()?;
+            let window_id = parts.next()?;
+            Some(TmuxPane {
+                id: id.to_string(),
+                title: title.to_string(),
+                active: active == "1",
+                window_id: window_id.to_string(),
+            })
         })
         .collect()
 }
@@ -80,17 +137,17 @@ pub fn parse_pane(output: &str) -> Result<TmuxPane> {
         .lines()
         .filter(|line| !line.is_empty())
         .find_map(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 4 {
-                Some(TmuxPane {
-                    id: parts[0].to_string(),
-                    title: parts[1].to_string(),
-                    active: parts[2] == "1",
-                    window_id: parts[3].to_string(),
-                })
-            } else {
-                None
-            }
+            let mut parts = line.splitn(4, FIELD_SEP);
+            let id = parts.next()?;
+            let active = parts.next()?;
+            let title = parts.next()?;
+            let window_id = parts.next()?;
+            Some(TmuxPane {
+                id: id.to_string(),
+                title: title.to_string(),
+                active: active == "1",
+                window_id: window_id.to_string(),
+            })
         })
         .ok_or_else(|| TmuxMcpError::TmuxError("Failed to parse pane output".to_string()))
 }
@@ -119,78 +176,18 @@ pub fn parse_command_output(
         .find('\n')
         .map(|i| end_line_start + i)
         .unwrap_or(content.len());
-    let end_line = &content[end_line_start..end_line_end];
-
-    let exit_code = end_line
+    let end_marker_line = &content[end_line_start..end_line_end];
+    let exit_str = end_marker_line
         .strip_prefix(end_marker_prefix)
-        .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| {
-            TmuxMcpError::CommandExecutionError("Failed to parse exit code".to_string())
-        })?;
+        .unwrap_or("")
+        .trim();
+    let code: i32 = exit_str.parse().map_err(|_| {
+        TmuxMcpError::CommandExecutionError("Invalid exit code in marker".to_string())
+    })?;
 
-    let output_start = start_index + start_marker.len();
-    let output_content = &content[output_start..end_index];
+    let output_start = content[start_index + start_marker.len()..end_line_start]
+        .trim_start_matches(['\r', '\n'])
+        .to_string();
 
-    let result = output_content
-        .find('\n')
-        .map(|i| output_content[i + 1..].trim().to_string())
-        .unwrap_or_else(|| output_content.trim().to_string());
-
-    Ok((result, exit_code))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_sessions() {
-        let output = "$0:session1:1:3\n$1:session2:0:1";
-        let sessions = parse_sessions(output);
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].id, "$0");
-        assert_eq!(sessions[0].name, "session1");
-        assert!(sessions[0].attached);
-        assert_eq!(sessions[0].windows, 3);
-    }
-
-    #[test]
-    fn test_parse_windows() {
-        let output = "@0:window1:1\n@1:window2:0";
-        let windows = parse_windows(output, "$0");
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].id, "@0");
-        assert_eq!(windows[0].name, "window1");
-        assert!(windows[0].active);
-    }
-
-    #[test]
-    fn test_parse_panes() {
-        let output = "%0:title1:1\n%1:title2:0";
-        let panes = parse_panes(output, "@0");
-        assert_eq!(panes.len(), 2);
-        assert_eq!(panes[0].id, "%0");
-        assert_eq!(panes[0].title, "title1");
-        assert!(panes[0].active);
-    }
-
-    #[test]
-    fn test_parse_pane_from_control_mode_output() {
-        let output = "%begin 1 2 1\n%4:title4:1:@2\n%end 1 2 1";
-        let pane = parse_pane(output).unwrap();
-        assert_eq!(pane.id, "%4");
-        assert_eq!(pane.title, "title4");
-        assert!(pane.active);
-        assert_eq!(pane.window_id, "@2");
-    }
-
-    #[test]
-    fn test_parse_command_output() {
-        let content = "TMUX_MCP_START\necho hello\nhello\nTMUX_MCP_DONE_0\n";
-        let (output, exit_code) =
-            parse_command_output(content, "TMUX_MCP_START", "TMUX_MCP_DONE_").unwrap();
-        assert_eq!(exit_code, 0);
-        // Output includes the command and its result
-        assert!(output.contains("hello"));
-    }
+    Ok((output_start, code))
 }

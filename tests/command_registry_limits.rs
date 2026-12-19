@@ -18,6 +18,7 @@ fn create_test_execution(id: &str) -> CommandExecution {
         result: Some("test output".to_string()),
         exit_code: Some(0),
         raw_mode: false,
+        target: Default::default(),
     }
 }
 

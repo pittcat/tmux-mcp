@@ -8,13 +8,15 @@ use axum::Router;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::json;
 use std::sync::Arc;
+use tmux_mcp_server::config::Config;
 use tmux_mcp_server::state::command_registry::CommandRegistry;
 use tokio::net::TcpListener;
 
 /// Spawn a test server using the transport router
 async fn spawn_server() -> (String, tokio::task::JoinHandle<()>) {
     let registry = Arc::new(CommandRegistry::new(100, 600));
-    let app: Router = tmux_mcp_server::transport::create_transport_router(registry);
+    let app: Router =
+        tmux_mcp_server::transport::create_transport_router(registry, Arc::new(Config::default()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

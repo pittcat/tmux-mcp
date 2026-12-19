@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio::signal;
@@ -12,6 +11,7 @@ use crate::state::command_registry::CommandRegistry;
 
 mod config;
 mod error;
+mod limits;
 mod logging;
 mod mcp;
 mod state;
@@ -25,7 +25,8 @@ async fn main() -> anyhow::Result<()> {
     logging::start_log_cleanup_task(logging_guard.cleanup_state());
 
     let config = Config::from_env()?;
-    info!("Starting tmux-mcp-server on {}", config.bind_addr);
+    let bind_addr = config.bind_addr.clone();
+    info!("Starting tmux-mcp-server on {}", bind_addr);
 
     let command_registry = Arc::new(CommandRegistry::new(
         config.max_commands,
@@ -44,9 +45,9 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = create_router(command_registry);
+    let app = create_router(command_registry, Arc::new(config));
 
-    let addr: SocketAddr = config.bind_addr.parse()?;
+    let addr: SocketAddr = bind_addr.parse()?;
     let listener = TcpListener::bind(&addr).await?;
     info!("Server listening on http://{}", addr);
 
@@ -60,16 +61,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn create_router(command_registry: Arc<CommandRegistry>) -> Router {
-    Router::new()
-        // HTTP transport layer with recovery and auth fallback support
-        .merge(transport::create_transport_router(command_registry.clone()))
-        // Legacy REST API endpoints (for compatibility)
-        .route("/mcp/tools", get(mcp::tools::list_tools))
-        .route("/mcp/tools/:name", post(mcp::tools::call_tool))
-        .route("/mcp/resources", get(mcp::resources::list_resources))
-        .route("/mcp/resources/:uri", get(mcp::resources::read_resource))
-        .layer(axum::extract::Extension(command_registry))
+fn create_router(command_registry: Arc<CommandRegistry>, config: Arc<Config>) -> Router {
+    transport::create_transport_router(command_registry, config)
 }
 
 async fn shutdown_signal() {

@@ -410,7 +410,7 @@ async fn case_01_at_t01_scope_verdicts_and_tmux_subprocess_counts() {
     assert_eq!(verdict, ScopeVerdict::Authorized);
     assert!(count > 0, "valid target must issue the authorized query");
     assert!(
-        output.contains("$0:sample"),
+        output.contains("$0␞0␞1␞sample"),
         "authorized probe should observe isolated session, got: {output:?}"
     );
     assert_eq!(count, 1);

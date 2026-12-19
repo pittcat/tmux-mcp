@@ -1,227 +1,443 @@
-use std::time::Duration;
-
-use tokio::process::Command;
-use tokio::time::timeout;
+use std::collections::BTreeMap;
 
 use crate::error::{Result, TmuxMcpError};
+use crate::tmux::client::{escape_tmux_format, TmuxClient, TmuxTarget};
 use crate::tmux::models::{ShellType, TmuxPane, TmuxSession, TmuxWindow};
 use crate::tmux::parser;
 
-/// Default timeout for tmux commands (10 seconds)
-const DEFAULT_TIMEOUT_SECS: u64 = 10;
-
-/// Execute a tmux command asynchronously with timeout.
-/// Uses bash to avoid zsh plugin issues.
-/// Does NOT use tmux -C (control mode) which can hang.
-pub async fn execute_tmux(tmux_command: &str) -> Result<String> {
-    execute_tmux_with_timeout(tmux_command, DEFAULT_TIMEOUT_SECS).await
+fn env_args(environment: Option<&BTreeMap<String, String>>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(map) = environment {
+        for (key, value) in map {
+            args.push("-e".to_string());
+            args.push(format!("{key}={value}"));
+        }
+    }
+    args
 }
 
-/// Execute a tmux command with a custom timeout
-pub async fn execute_tmux_with_timeout(tmux_command: &str, timeout_secs: u64) -> Result<String> {
-    let mut cmd = Command::new("bash");
-    cmd.args(["-c", &format!("tmux {}", tmux_command)]);
+fn push_opt(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        args.push(flag.to_string());
+        args.push(value.to_string());
+    }
+}
 
-    let result = timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
+fn args_refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
 
-    match result {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+pub async fn list_sessions(client: &TmuxClient, target: &TmuxTarget) -> Result<Vec<TmuxSession>> {
+    let output = client
+        .run(target, &["list-sessions", "-F", parser::SESSIONS_FORMAT])
+        .await?;
+    Ok(parser::parse_sessions(&output))
+}
 
-            if !output.status.success() {
-                let err_msg = if stderr.is_empty() {
-                    stdout.clone()
-                } else {
-                    stderr
-                };
+pub async fn find_session_by_name(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    name: &str,
+) -> Result<Option<TmuxSession>> {
+    let sessions = list_sessions(client, target).await?;
+    Ok(sessions.into_iter().find(|s| s.name == name))
+}
 
-                if err_msg.contains("no server running") || err_msg.contains("no such server") {
-                    return Err(TmuxMcpError::TmuxNotAvailable);
-                } else if err_msg.contains("can't find session")
-                    || err_msg.contains("no such session")
-                {
-                    return Err(TmuxMcpError::SessionNotFound(err_msg));
-                } else if err_msg.contains("can't find window")
-                    || err_msg.contains("no such window")
-                {
-                    return Err(TmuxMcpError::WindowNotFound(err_msg));
-                } else if err_msg.contains("can't find pane") || err_msg.contains("no such pane") {
-                    return Err(TmuxMcpError::PaneNotFound(err_msg));
-                }
-
-                return Err(TmuxMcpError::TmuxError(err_msg));
-            }
-
-            Ok(stdout.trim().to_string())
+pub async fn list_windows(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    session_id: Option<&str>,
+) -> Result<Vec<TmuxWindow>> {
+    match session_id {
+        Some(session_id) => {
+            let output = client
+                .run(
+                    target,
+                    &[
+                        "list-windows",
+                        "-t",
+                        session_id,
+                        "-F",
+                        parser::WINDOWS_FORMAT,
+                    ],
+                )
+                .await?;
+            Ok(parser::parse_windows(&output, session_id))
         }
-        Ok(Err(e)) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Err(TmuxMcpError::TmuxNotAvailable)
-            } else {
-                Err(TmuxMcpError::InternalError(e.to_string()))
-            }
-        }
-        Err(_) => {
-            // Timeout elapsed
-            Err(TmuxMcpError::TmuxTimeout(timeout_secs))
+        None => {
+            let output = client
+                .run(
+                    target,
+                    &["list-windows", "-a", "-F", parser::GLOBAL_WINDOWS_FORMAT],
+                )
+                .await?;
+            Ok(parser::parse_windows_all(&output))
         }
     }
 }
 
-pub async fn list_sessions() -> Result<Vec<TmuxSession>> {
-    let format = "#{session_id}:#{session_name}:#{?session_attached,1,0}:#{session_windows}";
-    let output = execute_tmux(&format!("list-sessions -F '{}'", format)).await?;
-    Ok(parser::parse_sessions(&output))
-}
-
-pub async fn find_session_by_name(name: &str) -> Result<Option<TmuxSession>> {
-    let sessions = list_sessions().await?;
-    Ok(sessions.into_iter().find(|s| s.name == name))
-}
-
-pub async fn list_windows(session_id: &str) -> Result<Vec<TmuxWindow>> {
-    let format = "#{window_id}:#{window_name}:#{?window_active,1,0}";
-    let output = execute_tmux(&format!(
-        "list-windows -t '{}' -F '{}'",
-        escape_target(session_id),
-        format
-    ))
-    .await?;
-    Ok(parser::parse_windows(&output, session_id))
-}
-
-pub async fn list_panes(window_id: &str) -> Result<Vec<TmuxPane>> {
-    let format = "#{pane_id}:#{pane_title}:#{?pane_active,1,0}";
-    let output = execute_tmux(&format!(
-        "list-panes -t '{}' -F '{}'",
-        escape_target(window_id),
-        format
-    ))
-    .await?;
-    Ok(parser::parse_panes(&output, window_id))
+pub async fn list_panes(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    window_id: Option<&str>,
+) -> Result<Vec<TmuxPane>> {
+    match window_id {
+        Some(window_id) => {
+            let output = client
+                .run(
+                    target,
+                    &["list-panes", "-t", window_id, "-F", parser::PANES_FORMAT],
+                )
+                .await?;
+            Ok(parser::parse_panes(&output, window_id))
+        }
+        None => {
+            let output = client
+                .run(
+                    target,
+                    &["list-panes", "-a", "-F", parser::GLOBAL_PANES_FORMAT],
+                )
+                .await?;
+            Ok(parser::parse_panes_all(&output))
+        }
+    }
 }
 
 pub async fn capture_pane_content(
+    client: &TmuxClient,
+    target: &TmuxTarget,
     pane_id: &str,
     lines: Option<usize>,
     include_colors: bool,
 ) -> Result<String> {
     let lines = lines.unwrap_or(200);
-    let color_flag = if include_colors { "-e" } else { "" };
-    let cmd = format!(
-        "capture-pane -p {} -t '{}' -S -{} -E -",
-        color_flag,
-        escape_target(pane_id),
-        lines
-    );
-    execute_tmux(cmd.trim()).await
+    let start = format!("-{lines}");
+    let mut args = vec!["capture-pane", "-p"];
+    if include_colors {
+        args.push("-e");
+    }
+    args.extend(["-t", pane_id, "-S", &start, "-E", "-"]);
+    client.run(target, &args).await
 }
 
-pub async fn create_session(name: &str) -> Result<TmuxSession> {
-    execute_tmux(&format!("new-session -d -s '{}'", name)).await?;
-    find_session_by_name(name)
+pub async fn create_session(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    name: &str,
+    start_directory: Option<&str>,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<TmuxSession> {
+    let escaped_name = escape_tmux_format(name);
+    let mut args: Vec<String> = vec![
+        "new-session".to_string(),
+        "-d".to_string(),
+        "-s".to_string(),
+        escaped_name,
+    ];
+    push_opt(&mut args, "-c", start_directory);
+    args.extend(env_args(environment));
+    client.run(target, &args_refs(&args)).await?;
+    find_session_by_name(client, target, name)
         .await?
         .ok_or_else(|| TmuxMcpError::TmuxError("Failed to create session".to_string()))
 }
 
-pub async fn create_window(session_id: &str, name: &str) -> Result<TmuxWindow> {
-    execute_tmux(&format!(
-        "new-window -t '{}' -n '{}'",
-        escape_target(session_id),
-        name
-    ))
-    .await?;
-    let windows = list_windows(session_id).await?;
+pub async fn create_window(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    session_id: &str,
+    name: &str,
+    start_directory: Option<&str>,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<TmuxWindow> {
+    let escaped_name = escape_tmux_format(name);
+    let mut args: Vec<String> = vec![
+        "new-window".to_string(),
+        "-t".to_string(),
+        session_id.to_string(),
+        "-n".to_string(),
+        escaped_name,
+    ];
+    push_opt(&mut args, "-c", start_directory);
+    args.extend(env_args(environment));
+    client.run(target, &args_refs(&args)).await?;
+    let windows = list_windows(client, target, Some(session_id)).await?;
     windows
         .into_iter()
         .find(|w| w.name == name)
         .ok_or_else(|| TmuxMcpError::TmuxError("Failed to create window".to_string()))
 }
 
-pub async fn kill_session(session_id: &str) -> Result<()> {
-    execute_tmux(&format!("kill-session -t '{}'", escape_target(session_id)))
+pub async fn rename_session(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    session_id: &str,
+    new_name: &str,
+) -> Result<()> {
+    let escaped = escape_tmux_format(new_name);
+    client
+        .run(
+            target,
+            &["rename-session", "-t", session_id, escaped.as_str()],
+        )
         .await
         .map(|_| ())
 }
 
-pub async fn kill_window(window_id: &str) -> Result<()> {
-    execute_tmux(&format!("kill-window -t '{}'", escape_target(window_id)))
+pub async fn rename_window(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    window_id: &str,
+    new_name: &str,
+) -> Result<()> {
+    let escaped = escape_tmux_format(new_name);
+    client
+        .run(
+            target,
+            &["rename-window", "-t", window_id, escaped.as_str()],
+        )
         .await
         .map(|_| ())
 }
 
-pub async fn kill_pane(pane_id: &str) -> Result<()> {
-    execute_tmux(&format!("kill-pane -t '{}'", escape_target(pane_id)))
+pub async fn kill_session(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    session_id: &str,
+) -> Result<()> {
+    client
+        .run(target, &["kill-session", "-t", session_id])
         .await
         .map(|_| ())
+}
+
+pub async fn kill_window(client: &TmuxClient, target: &TmuxTarget, window_id: &str) -> Result<()> {
+    client
+        .run(target, &["kill-window", "-t", window_id])
+        .await
+        .map(|_| ())
+}
+
+pub async fn kill_pane(client: &TmuxClient, target: &TmuxTarget, pane_id: &str) -> Result<()> {
+    client
+        .run(target, &["kill-pane", "-t", pane_id])
+        .await
+        .map(|_| ())
+}
+
+pub async fn kill_server(client: &TmuxClient, target: &TmuxTarget) -> Result<()> {
+    client.run(target, &["kill-server"]).await.map(|_| ())
 }
 
 pub async fn split_pane(
+    client: &TmuxClient,
+    target: &TmuxTarget,
     target_pane_id: &str,
     direction: &str,
     size: Option<u8>,
+    start_directory: Option<&str>,
+    environment: Option<&BTreeMap<String, String>>,
 ) -> Result<TmuxPane> {
     let dir_flag = if direction == "horizontal" {
         "-h"
     } else {
         "-v"
     };
-    let size_flag = size
-        .filter(|s| *s > 0 && *s < 100)
-        .map(|s| format!(" -p {}", s))
-        .unwrap_or_default();
+    let mut args: Vec<String> = vec![
+        "split-window".to_string(),
+        dir_flag.to_string(),
+        "-P".to_string(),
+        "-F".to_string(),
+        parser::SPLIT_PANE_FORMAT.to_string(),
+        "-t".to_string(),
+        target_pane_id.to_string(),
+    ];
+    if let Some(size) = size.filter(|s| *s > 0 && *s < 100) {
+        args.push("-p".to_string());
+        args.push(size.to_string());
+    }
+    push_opt(&mut args, "-c", start_directory);
+    args.extend(env_args(environment));
 
-    let output = execute_tmux(&format!(
-        "split-window {} -P -F '#{{pane_id}}:#{{pane_title}}:#{{?pane_active,1,0}}:#{{window_id}}' -t '{}'{}",
-        dir_flag,
-        escape_target(target_pane_id),
-        size_flag
-    ))
-    .await?;
+    let output = client.run(target, &args_refs(&args)).await?;
     parser::parse_pane(&output)
 }
 
-pub async fn send_keys(pane_id: &str, keys: &str, is_special: bool) -> Result<()> {
-    if is_special {
-        execute_tmux(&format!(
-            "send-keys -t '{}' {}",
-            escape_target(pane_id),
-            keys
-        ))
+pub async fn select_window(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    window_id: &str,
+) -> Result<()> {
+    client
+        .run(target, &["select-window", "-t", window_id])
         .await
         .map(|_| ())
-    } else {
-        for ch in keys.chars() {
-            let escaped = if ch == '\'' {
-                "'\\''".to_string()
-            } else {
-                ch.to_string()
-            };
-            execute_tmux(&format!(
-                "send-keys -t '{}' '{}'",
-                escape_target(pane_id),
-                escaped
-            ))
-            .await?;
+}
+
+pub async fn select_pane(client: &TmuxClient, target: &TmuxTarget, pane_id: &str) -> Result<()> {
+    client
+        .run(target, &["select-pane", "-t", pane_id])
+        .await
+        .map(|_| ())
+}
+
+pub async fn resize_pane(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    direction: Option<&str>,
+    adjustment: Option<i64>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<()> {
+    let mut args: Vec<String> = vec![
+        "resize-pane".to_string(),
+        "-t".to_string(),
+        pane_id.to_string(),
+    ];
+    if let Some(direction) = direction {
+        let flag = match direction {
+            "left" => "-L",
+            "right" => "-R",
+            "up" => "-U",
+            "down" => "-D",
+            _ => {
+                return Err(TmuxMcpError::InvalidParameter(
+                    "direction: must be left, right, up, or down".to_string(),
+                ))
+            }
+        };
+        args.push(flag.to_string());
+        if let Some(adjustment) = adjustment {
+            args.push(adjustment.to_string());
         }
-        Ok(())
+    } else {
+        if let Some(width) = width {
+            args.push("-x".to_string());
+            args.push(width.to_string());
+        }
+        if let Some(height) = height {
+            args.push("-y".to_string());
+            args.push(height.to_string());
+        }
     }
+    client.run(target, &args_refs(&args)).await.map(|_| ())
 }
 
-pub async fn send_keys_enter(pane_id: &str, command: &str) -> Result<()> {
-    let escaped = command.replace('\'', "'\\''");
-    execute_tmux(&format!(
-        "send-keys -t '{}' '{}' Enter",
-        escape_target(pane_id),
-        escaped
-    ))
-    .await
-    .map(|_| ())
+pub async fn resize_window(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    window_id: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<()> {
+    let mut args: Vec<String> = vec![
+        "resize-window".to_string(),
+        "-t".to_string(),
+        window_id.to_string(),
+    ];
+    if let Some(width) = width {
+        args.push("-x".to_string());
+        args.push(width.to_string());
+    }
+    if let Some(height) = height {
+        args.push("-y".to_string());
+        args.push(height.to_string());
+    }
+    client.run(target, &args_refs(&args)).await.map(|_| ())
 }
 
-fn escape_target(target: &str) -> String {
-    target.replace('\'', "'\\''")
+pub async fn select_layout(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    window_id: &str,
+    layout: &str,
+) -> Result<()> {
+    client
+        .run(target, &["select-layout", "-t", window_id, layout])
+        .await
+        .map(|_| ())
+}
+
+pub async fn respawn_pane(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    kill: bool,
+    command: Option<&str>,
+    start_directory: Option<&str>,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    let mut args: Vec<String> = vec!["respawn-pane".to_string()];
+    if kill {
+        args.push("-k".to_string());
+    }
+    push_opt(&mut args, "-c", start_directory);
+    args.extend(env_args(environment));
+    args.push("-t".to_string());
+    args.push(pane_id.to_string());
+    if let Some(command) = command {
+        args.push(command.to_string());
+    }
+    client.run(target, &args_refs(&args)).await.map(|_| ())
+}
+
+pub async fn clear_pane(client: &TmuxClient, target: &TmuxTarget, pane_id: &str) -> Result<()> {
+    client
+        .run(target, &["send-keys", "-t", pane_id, "C-l"])
+        .await
+        .map(|_| ())
+}
+
+pub async fn send_keys_raw(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    keys: &str,
+    enter: bool,
+    literal: bool,
+    suppress_history: bool,
+) -> Result<()> {
+    let key_text = if suppress_history {
+        format!(" {keys}")
+    } else {
+        keys.to_string()
+    };
+    let mut args: Vec<String> = vec![
+        "send-keys".to_string(),
+        "-t".to_string(),
+        pane_id.to_string(),
+    ];
+    if literal {
+        args.push("-l".to_string());
+    }
+    args.push(key_text);
+    client.run(target, &args_refs(&args)).await?;
+    if enter {
+        client
+            .run(target, &["send-keys", "-t", pane_id, "Enter"])
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn send_keys_literal(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    text: &str,
+    enter: bool,
+) -> Result<()> {
+    send_keys_raw(client, target, pane_id, text, enter, true, false).await
+}
+
+pub async fn send_keys_enter(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    command: &str,
+) -> Result<()> {
+    send_keys_literal(client, target, pane_id, command, true).await
 }
 
 pub fn get_end_marker_text(shell_type: ShellType) -> String {

@@ -1,181 +1,276 @@
-use std::sync::Arc;
+use serde_json::{json, Value};
 
-use axum::extract::{Extension, Path};
-use axum::response::Json as AxumJson;
-use serde::Serialize;
-use serde_json::json;
-
-use crate::error::Result;
-use crate::state::command_registry::CommandRegistry;
+use crate::error::{Result, TmuxMcpError};
+use crate::mcp::handlers::ToolRuntime;
+use crate::tmux::command;
+use crate::tmux::models::CommandExecution;
+use crate::tmux::pane_state::read_pane_info;
 use crate::tmux::service;
+use crate::transport::http::TransportState;
 
-#[derive(Debug, Serialize)]
-struct Resource {
-    name: String,
-    uri: String,
-    description: String,
+fn is_valid_id(prefix: char, value: &str) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-pub async fn list_resources(
-    Extension(registry): Extension<Arc<CommandRegistry>>,
-) -> AxumJson<serde_json::Value> {
-    let mut resources = vec![];
+fn template(uri: &str, name: &str, description: &str, mime_type: &str) -> Value {
+    json!({
+        "uriTemplate": uri,
+        "name": name,
+        "description": description,
+        "mimeType": mime_type,
+    })
+}
 
-    // Add sessions resource
-    resources.push(Resource {
-        name: "Tmux Sessions".to_string(),
-        uri: "tmux://sessions".to_string(),
-        description: "List of all tmux sessions".to_string(),
-    });
+pub fn list_templates() -> Value {
+    json!({
+        "resourceTemplates": [
+            template("tmux://sessions/{sessionId}", "Session detail with windows", "Session metadata and its windows", "application/json"),
+            template("tmux://sessions/{sessionId}/windows", "Session windows", "Windows in a session", "application/json"),
+            template("tmux://windows/{windowId}", "Window detail with panes", "Window metadata and its panes", "application/json"),
+            template("tmux://panes/{paneId}", "Pane info", "Pane geometry, cursor, mode, and process metadata", "application/json"),
+            template("tmux://panes/{paneId}/content", "Pane content", "Captured content of a pane", "text/plain"),
+            template("tmux://command/{commandId}/result", "Command execution result", "Result of a command started by execute-command", "text/plain"),
+        ]
+    })
+}
 
-    // Add pane resources
-    if let Ok(sessions) = service::list_sessions().await {
+fn resource(uri: String, name: String, description: String, mime_type: &str) -> Value {
+    json!({
+        "uri": uri,
+        "name": name,
+        "description": description,
+        "mimeType": mime_type,
+    })
+}
+
+pub async fn list_resources(state: &TransportState) -> Result<Value> {
+    let runtime = ToolRuntime::new(
+        state.command_registry.clone(),
+        state.config.clone(),
+        state.caller.clone(),
+    );
+    let target = runtime.config.resolve_target(None);
+    let mut resources = vec![resource(
+        "tmux://sessions".to_string(),
+        "Tmux Sessions".to_string(),
+        "List of all tmux sessions".to_string(),
+        "application/json",
+    )];
+
+    if let Ok(sessions) = service::list_sessions(&runtime.client, &target).await {
         for session in sessions {
-            if let Ok(windows) = service::list_windows(&session.id).await {
-                for window in windows {
-                    if let Ok(panes) = service::list_panes(&window.id).await {
-                        for pane in panes {
-                            resources.push(Resource {
-                                name: format!(
-                                    "Pane: {} - {} - {} {}",
-                                    session.name,
-                                    pane.id,
-                                    pane.title,
-                                    if pane.active { "(active)" } else { "" }
-                                ),
-                                uri: format!("tmux://pane/{}", pane.id),
-                                description: format!(
-                                    "Content from pane {} - {} in session {}",
-                                    pane.id, pane.title, session.name
-                                ),
-                            });
-                        }
-                    }
+            let Ok(windows) =
+                service::list_windows(&runtime.client, &target, Some(&session.id)).await
+            else {
+                continue;
+            };
+            for window in windows {
+                let Ok(panes) =
+                    service::list_panes(&runtime.client, &target, Some(&window.id)).await
+                else {
+                    continue;
+                };
+                for pane in panes {
+                    resources.push(resource(
+                        format!("tmux://panes/{}/content", pane.id),
+                        format!("Pane: {} - {} {}", session.name, pane.id, pane.title),
+                        format!(
+                            "Content from pane {} - {} in session {}",
+                            pane.id, pane.title, session.name
+                        ),
+                        "text/plain",
+                    ));
                 }
             }
         }
     }
 
-    // Add command resources
-    registry.cleanup_expired();
-    if !registry.is_empty() {
-        resources.reserve(registry.len());
-        for cmd in registry.list_active() {
-            resources.push(Resource {
-                name: format!(
-                    "Command: {}{}",
-                    &cmd.command[..cmd.command.len().min(30)],
-                    if cmd.command.len() > 30 { "..." } else { "" }
-                ),
-                uri: format!("tmux://command/{}/result", cmd.id),
-                description: format!("Execution status: {:?}", cmd.status),
-            });
-        }
+    state.command_registry.cleanup_expired();
+    for exec in state.command_registry.list_active() {
+        let preview: String = exec.command.chars().take(30).collect();
+        let label = if exec.command.chars().count() > 30 {
+            format!("{preview}...")
+        } else {
+            preview
+        };
+        resources.push(resource(
+            format!("tmux://command/{}/result", exec.id),
+            format!("Command: {label}"),
+            format!("Execution status: {:?}", exec.status),
+            "text/plain",
+        ));
     }
 
-    AxumJson(json!({ "resources": resources }))
+    Ok(json!({ "resources": resources }))
 }
 
-pub async fn read_resource(
-    Path(uri): Path<String>,
-    Extension(registry): Extension<Arc<CommandRegistry>>,
-) -> Result<AxumJson<serde_json::Value>> {
-    let result = if uri == "tmux://sessions" {
-        handle_read_sessions().await?
-    } else if uri.starts_with("tmux://pane/") {
-        let pane_id = uri.strip_prefix("tmux://pane/").unwrap_or("");
-        handle_read_pane(pane_id).await?
-    } else if uri.starts_with("tmux://command/") && uri.ends_with("/result") {
-        let command_id = uri
-            .strip_prefix("tmux://command/")
-            .and_then(|s| s.strip_suffix("/result"))
-            .unwrap_or("");
-        handle_read_command_result(registry, command_id).await?
+fn result_content(uri: &str, mime_type: &str, text: String) -> Value {
+    json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime_type,
+            "text": text,
+        }]
+    })
+}
+
+fn command_result_text(exec: &CommandExecution) -> String {
+    if exec.status == crate::tmux::models::CommandStatus::Pending {
+        if let Some(result) = &exec.result {
+            format!(
+                "Status: pending\nCommand: {}\n\n--- Message ---\n{}",
+                exec.command, result
+            )
+        } else {
+            format!(
+                "Command still executing...\nStarted: {}\nCommand: {}",
+                exec.start_time.to_rfc3339(),
+                exec.command
+            )
+        }
     } else {
-        return Ok(AxumJson(json!({
-            "contents": [{
-                "uri": uri,
-                "text": format!("Unknown resource URI: {}", uri)
-            }]
-        })));
-    };
-
-    Ok(AxumJson(result))
+        format!(
+            "Status: {:?}\nExit code: {}\nCommand: {}\n\n--- Output ---\n{}",
+            exec.status,
+            exec.exit_code.unwrap_or(-1),
+            exec.command,
+            exec.result.clone().unwrap_or_default()
+        )
+    }
 }
 
-async fn handle_read_sessions() -> Result<serde_json::Value> {
-    let sessions = service::list_sessions().await?;
-    let session_data: Vec<_> = sessions
-        .into_iter()
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "name": s.name,
-                "attached": s.attached,
-                "windows": s.windows
-            })
-        })
-        .collect();
+pub async fn read_resource(state: &TransportState, uri: &str) -> Result<Value> {
+    let runtime = ToolRuntime::new(
+        state.command_registry.clone(),
+        state.config.clone(),
+        state.caller.clone(),
+    );
+    let target = runtime.config.resolve_target(None);
 
-    Ok(json!({
-        "contents": [{
-            "uri": "tmux://sessions",
-            "text": serde_json::to_string_pretty(&session_data)?
-        }]
-    }))
-}
+    if uri == "tmux://sessions" {
+        let sessions = service::list_sessions(&runtime.client, &target).await?;
+        return Ok(result_content(
+            uri,
+            "application/json",
+            serde_json::to_string_pretty(&sessions)?,
+        ));
+    }
 
-async fn handle_read_pane(pane_id: &str) -> Result<serde_json::Value> {
-    let content = service::capture_pane_content(pane_id, Some(200), false).await?;
-
-    Ok(json!({
-        "contents": [{
-            "uri": format!("tmux://pane/{}", pane_id),
-            "text": content
-        }]
-    }))
-}
-
-async fn handle_read_command_result(
-    registry: Arc<CommandRegistry>,
-    command_id: &str,
-) -> Result<serde_json::Value> {
-    use crate::tmux::command;
-
-    let command = command::check_command_status(registry, command_id.to_string()).await?;
-
-    let text = match command {
-        Some(cmd) => {
-            if cmd.status == crate::tmux::models::CommandStatus::Pending {
-                if let Some(result) = cmd.result {
-                    format!(
-                        "Status: pending\nCommand: {}\n\n--- Message ---\n{}",
-                        cmd.command, result
-                    )
-                } else {
-                    format!(
-                        "Command still executing...\nStarted: {}\nCommand: {}",
-                        cmd.start_time.to_rfc3339(),
-                        cmd.command
-                    )
-                }
-            } else {
-                format!(
-                    "Status: {:?}\nExit code: {}\nCommand: {}\n\n--- Output ---\n{}",
-                    cmd.status,
-                    cmd.exit_code.unwrap_or(-1),
-                    cmd.command,
-                    cmd.result.unwrap_or_default()
-                )
+    if let Some(rest) = uri.strip_prefix("tmux://sessions/") {
+        if let Some(session_id) = rest.strip_suffix("/windows") {
+            if !is_valid_id('$', session_id) {
+                return Err(TmuxMcpError::InvalidParameter(format!(
+                    "Unknown resource URI: {uri}"
+                )));
             }
+            let windows = service::list_windows(&runtime.client, &target, Some(session_id)).await?;
+            return Ok(result_content(
+                uri,
+                "application/json",
+                serde_json::to_string_pretty(&windows)?,
+            ));
         }
-        None => format!("Command not found: {}", command_id),
-    };
+        if !is_valid_id('$', rest) {
+            return Err(TmuxMcpError::InvalidParameter(format!(
+                "Unknown resource URI: {uri}"
+            )));
+        }
+        let sessions = service::list_sessions(&runtime.client, &target).await?;
+        let session = sessions
+            .into_iter()
+            .find(|s| s.id == rest)
+            .ok_or_else(|| TmuxMcpError::SessionNotFound(rest.to_string()))?;
+        let windows = service::list_windows(&runtime.client, &target, Some(rest)).await?;
+        let payload = json!({"session": session, "windows": windows});
+        return Ok(result_content(
+            uri,
+            "application/json",
+            serde_json::to_string_pretty(&payload)?,
+        ));
+    }
 
-    Ok(json!({
-        "contents": [{
-            "uri": format!("tmux://command/{}/result", command_id),
-            "text": text
-        }]
-    }))
+    if let Some(window_id) = uri.strip_prefix("tmux://windows/") {
+        if !is_valid_id('@', window_id) {
+            return Err(TmuxMcpError::InvalidParameter(format!(
+                "Unknown resource URI: {uri}"
+            )));
+        }
+        let windows = service::list_windows(&runtime.client, &target, None).await?;
+        let window = windows
+            .into_iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| TmuxMcpError::WindowNotFound(window_id.to_string()))?;
+        let panes = service::list_panes(&runtime.client, &target, Some(window_id)).await?;
+        let payload = json!({"window": window, "panes": panes});
+        return Ok(result_content(
+            uri,
+            "application/json",
+            serde_json::to_string_pretty(&payload)?,
+        ));
+    }
+
+    if let Some(rest) = uri.strip_prefix("tmux://panes/") {
+        if let Some(pane_id) = rest.strip_suffix("/content") {
+            if !is_valid_id('%', pane_id) {
+                return Err(TmuxMcpError::InvalidParameter(format!(
+                    "Unknown resource URI: {uri}"
+                )));
+            }
+            let content =
+                service::capture_pane_content(&runtime.client, &target, pane_id, Some(200), false)
+                    .await?;
+            return Ok(result_content(uri, "text/plain", content));
+        }
+        if !is_valid_id('%', rest) {
+            return Err(TmuxMcpError::InvalidParameter(format!(
+                "Unknown resource URI: {uri}"
+            )));
+        }
+        let info = read_pane_info(&runtime.client, &target, rest).await?;
+        return Ok(result_content(
+            uri,
+            "application/json",
+            serde_json::to_string_pretty(&info)?,
+        ));
+    }
+
+    if let Some(pane_id) = uri.strip_prefix("tmux://pane/") {
+        if !is_valid_id('%', pane_id) {
+            return Err(TmuxMcpError::InvalidParameter(format!(
+                "Unknown resource URI: {uri}"
+            )));
+        }
+        let content =
+            service::capture_pane_content(&runtime.client, &target, pane_id, Some(200), false)
+                .await?;
+        return Ok(result_content(uri, "text/plain", content));
+    }
+
+    if let Some(rest) = uri.strip_prefix("tmux://command/") {
+        let Some(command_id) = rest.strip_suffix("/result") else {
+            return Err(TmuxMcpError::InvalidParameter(format!(
+                "Unknown resource URI: {uri}"
+            )));
+        };
+        let execution = command::check_command_status(
+            state.command_registry.clone(),
+            &runtime.client,
+            command_id.to_string(),
+        )
+        .await?;
+        let Some(exec) = execution else {
+            return Err(TmuxMcpError::CommandNotFound(command_id.to_string()));
+        };
+        return Ok(result_content(
+            uri,
+            "text/plain",
+            command_result_text(&exec),
+        ));
+    }
+
+    Err(TmuxMcpError::InvalidParameter(format!(
+        "Unknown resource URI: {uri}"
+    )))
 }
