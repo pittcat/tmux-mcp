@@ -9,3 +9,7 @@
 PROMPT.md
 ralph.yml
 .envrc
+
+# Python bytecode from local helper scripts
+__pycache__/
+*.pyc

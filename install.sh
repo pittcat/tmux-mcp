@@ -6,6 +6,10 @@
 
 set -e
 
+# Repository script location (used to dispatch the Skills subcommand before
+# legacy service argument parsing).
+INSTALLER_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Configuration
 APP_NAME="tmux-mcp-server"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
@@ -35,20 +39,43 @@ error() { echo -e "${RED}[ERROR]${NC} $1"; }
 usage() {
     cat << 'EOF'
 Usage: ./install.sh [OPTIONS]
+       ./install.sh skills <install|update|uninstall|doctor> [OPTIONS]
 
-Options:
+Service options (legacy entrypoint; no Python dependency):
     -b, --binary PATH       Use existing binary path, skip source build
     -s, --skip-build        Skip build, assume binary is in ~/.local/bin/
     -i, --install-dir DIR   Install directory (default: ~/.local/bin)
     -c, --config-dir DIR    Config directory (default: ~/.config/tmux-mcp)
-    --bind ADDR             Bind address (default: 127.0.0.1:8090)
+    --bind ADDR             Loopback bind address (default: 127.0.0.1:8090)
     --max-cmd N             Maximum commands (default: 1000)
     --ttl SECONDS           Command TTL in seconds (default: 600)
     -u, --uninstall         Uninstall service
     -h, --help              Show this help
 
+Skills and client configuration (requires Python 3.11+):
+    ./install.sh skills install   --global --client all --full
+    ./install.sh skills install   --project DIR --client codex --skill all --dry-run
+    ./install.sh skills install   --project DIR --client claude --configure --url URL
+    ./install.sh skills update    --global --client all --skill all
+    ./install.sh skills doctor    --project DIR --client codex
+    ./install.sh skills uninstall --project DIR --client codex --skill all --remove-config
+
+    Skills options:
+      --global | --project DIR   Choose exactly one scope
+      --client claude|codex|all  Target client (required)
+      --skill user|dev|all       Package selection (default: user; dev = contributor skill)
+      --configure                Register existing service, no deployment
+      --full                     Deploy or reuse service, then configure clients
+      --url URL                  Loopback MCP URL for --configure/--full
+      --dry-run                  Preview only; no writes, builds, or service start
+      --remove-config            Uninstall: remove managed client registrations
+      --binary/--skip-build/--install-dir/--bind/--max-cmd/--ttl
+                                 Passed through to service setup with --full
+    Run `./install.sh skills --help` for full details. Scope and client must be
+    explicit. Skill-only installs need no Rust, tmux, or running service.
+
 Examples:
-    # Build from source and install
+    # Build from source and install the service
     ./install.sh
 
     # Use an existing binary
@@ -57,11 +84,26 @@ Examples:
     # Binary already in ~/.local/bin/, configure service only
     ./install.sh --skip-build
 
-    # Custom install directory
-    ./install.sh --install-dir /usr/local/bin
+    # Install the user Skill and configure both clients with a shared service
+    ./install.sh skills install --global --client all --full
 
-    # Uninstall
+    # Preview contributor Skills in a project, then configure Codex manually
+    ./install.sh skills install --project ../app --client codex --skill all --dry-run
+
+    # Diagnose installation, protocol, service, and client visibility
+    ./install.sh skills doctor --global --client all
+
+    # Uninstall service
     ./install.sh --uninstall
+
+Notes:
+    - The installer probes the MCP endpoint with bounded POST initialize
+      requests. A compatible tmux-mcp service is reused; an unknown listener is
+      never killed and causes the install to stop.
+    - Automatic service/client configuration only targets loopback addresses.
+      Full installs share the user-level service across projects.
+    - Config and manifest writes are atomic; failed installs roll back this
+      run's writes where unchanged and report any paths needing manual review.
 
 EOF
 }
@@ -164,9 +206,6 @@ install_binary() {
 setup_systemd_service() {
     info "Configuring systemd user service..."
 
-    # Ensure port is available first
-    ensure_port_available
-
     local service_dir="$HOME/.config/systemd/user"
     local service_file="$service_dir/$APP_NAME.service"
 
@@ -212,54 +251,124 @@ EOF
     fi
 }
 
-# Check and release port
-ensure_port_available() {
-    local port="${BIND_ADDR##*:}"
-    info "Checking if port $port is available..."
-
-    # Check port usage (get all PIDs)
-    local pids
-    pids=$(lsof -ti :"$port" 2>/dev/null | tr '\n' ' ' || true)
-
-    if [ -n "$pids" ]; then
-        warn "Port $port is in use by process: $pids"
-
-        # Try to stop launchd service
-        if launchctl list | grep -q "com.pittcat.$APP_NAME"; then
-            info "Stopping existing launchd service..."
-            launchctl stop "com.pittcat.$APP_NAME" 2>/dev/null || true
-            launchctl unload "$HOME/Library/LaunchAgents/com.pittcat.$APP_NAME.plist" 2>/dev/null || true
-            sleep 2
-        fi
-
-        # Check again
-        pids=$(lsof -ti :"$port" 2>/dev/null | tr '\n' ' ' || true)
-        if [ -n "$pids" ]; then
-            info "Force killing process: $pids..."
-            for pid in $pids; do
-                kill -9 "$pid" 2>/dev/null || true
-            done
-            sleep 2
-        fi
-
-        # Final check
-        if lsof -ti :"$port" >/dev/null 2>&1; then
-            error "Cannot release port $port, please check manually: lsof -i :$port"
-            exit 1
-        fi
-
-        success "Port $port released"
+# Validate that automatic service configuration only targets loopback.
+validate_loopback_bind() {
+    local host
+    if [[ "$BIND_ADDR" == \[*\]:* ]]; then
+        host="${BIND_ADDR#\[}"
+        host="${host%%\]*}"
+    elif [[ "$BIND_ADDR" == *:* ]]; then
+        host="${BIND_ADDR%:*}"
     else
-        success "Port $port is free"
+        host="$BIND_ADDR"
     fi
+    local host_lower
+    host_lower="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+    case "$host_lower" in
+        127.0.0.1|localhost|::1)
+            ;;
+        *)
+            error "Automatic service configuration only supports loopback bind addresses (got: $BIND_ADDR)"
+            exit 1
+            ;;
+    esac
+}
+
+service_mcp_url() {
+    printf 'http://%s/mcp' "$BIND_ADDR"
+}
+
+# POST an MCP JSON-RPC payload with curl. Prints the HTTP status; returns curl's
+# exit code. Uses only bounded, explicit POST requests (never GET/SSE probes).
+curl_post_mcp() {
+    local url="$1"
+    local payload="$2"
+    local body_file="$3"
+    local protocol_header="${4:-}"
+    local -a args
+    args=(--max-time 2 -sS -o "$body_file" -w '%{http_code}'
+        -H 'Content-Type: application/json'
+        -H 'Accept: application/json, text/event-stream'
+        -X POST -d "$payload")
+    if [ -n "$protocol_header" ]; then
+        args+=(-H "MCP-Protocol-Version: $protocol_header")
+    fi
+    curl "${args[@]}" "$url"
+}
+
+# Probe the configured endpoint before touching the service or binary.
+# Sets PROBE_RESULT to: compatible | free | conflict.
+probe_mcp_service() {
+    local url port body_file status curl_rc
+    url="$(service_mcp_url)"
+    port="${BIND_ADDR##*:}"
+    body_file="$(mktemp "${TMPDIR:-/tmp}/tmux-mcp-probe.XXXXXX")"
+    local payload='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"tmux-mcp-install","version":"1.0"}}}'
+
+    if ! command -v curl >/dev/null 2>&1; then
+        rm -f "$body_file"
+        PROBE_RESULT="conflict"
+        PROBE_DETAIL="curl is required to probe the MCP endpoint"
+        return 0
+    fi
+
+    set +e
+    status="$(curl_post_mcp "$url" "$payload" "$body_file")"
+    curl_rc=$?
+    set -e
+
+    local has_listener="false"
+    if command -v lsof >/dev/null 2>&1; then
+        if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+            has_listener="true"
+        fi
+    fi
+
+    if [ "$curl_rc" -eq 0 ] && [ "$status" = "200" ] && \
+        grep -Eq '"name"[[:space:]]*:[[:space:]]*"tmux-mcp-server"' "$body_file" 2>/dev/null; then
+        PROBE_RESULT="compatible"
+    elif [ "$curl_rc" -eq 0 ]; then
+        PROBE_RESULT="conflict"
+        PROBE_DETAIL="endpoint responded with HTTP $status but is not a compatible tmux-mcp server"
+    elif [ "$curl_rc" -eq 7 ] && [ "$has_listener" = "false" ]; then
+        PROBE_RESULT="free"
+    elif [ "$curl_rc" -eq 28 ]; then
+        PROBE_RESULT="conflict"
+        PROBE_DETAIL="endpoint accepted the connection but did not respond before timeout"
+    elif [ "$has_listener" = "true" ] || [ "$curl_rc" -ne 7 ]; then
+        PROBE_RESULT="conflict"
+        PROBE_DETAIL="target port is occupied by an unrecognized or non-tmux-mcp process"
+    else
+        PROBE_RESULT="free"
+    fi
+    rm -f "$body_file"
+}
+
+prepare_service_target() {
+    local port="${BIND_ADDR##*:}"
+    validate_loopback_bind
+    info "Probing MCP endpoint http://${BIND_ADDR}/mcp ..."
+    probe_mcp_service
+    case "$PROBE_RESULT" in
+        compatible)
+            REUSE_EXISTING_SERVICE="true"
+            success "Reusing existing compatible tmux-mcp service on port $port (no restart)"
+            ;;
+        free)
+            REUSE_EXISTING_SERVICE="false"
+            success "Port $port is free"
+            ;;
+        *)
+            REUSE_EXISTING_SERVICE="false"
+            error "Cannot configure port $port: ${PROBE_DETAIL:-unrecognized listener or service}. Refusing to stop or replace it. Check manually: lsof -nP -iTCP:$port -sTCP:LISTEN"
+            exit 1
+            ;;
+    esac
 }
 
 # Create launchd service (macOS)
 setup_launchd_service() {
     info "Configuring launchd service..."
-
-    # Ensure port is available first
-    ensure_port_available
 
     local plist_dir="$HOME/Library/LaunchAgents"
     local plist_file="$plist_dir/com.pittcat.$APP_NAME.plist"
@@ -371,29 +480,73 @@ uninstall() {
     success "Uninstall completed"
 }
 
+# Perform the MCP POST handshake: initialize, notifications/initialized,
+# and tools/list. Returns 0 only when all three responses are valid.
+verify_mcp_protocol() {
+    local url="$1"
+    local tmpdir status rc
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/tmux-mcp-verify.XXXXXX")"
+    local init_payload='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"tmux-mcp-install","version":"1.0"}}}'
+    local notif_payload='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    local tools_payload='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+    LAST_TOOL_COUNT=""
+
+    set +e
+    status="$(curl_post_mcp "$url" "$init_payload" "$tmpdir/init" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [ "$status" != "200" ] || \
+        ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"tmux-mcp-server"' "$tmpdir/init" 2>/dev/null; then
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    set +e
+    status="$(curl_post_mcp "$url" "$notif_payload" "$tmpdir/notif" "2025-03-26" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [ "$status" != "202" ] || [ -s "$tmpdir/notif" ]; then
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    set +e
+    status="$(curl_post_mcp "$url" "$tools_payload" "$tmpdir/tools" "2025-03-26" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [ "$status" != "200" ] || \
+        ! grep -q '"tools"[[:space:]]*:[[:space:]]*\[' "$tmpdir/tools" 2>/dev/null; then
+        rm -rf "$tmpdir"
+        return 1
+    fi
+    LAST_TOOL_COUNT="$(grep -o '"name"' "$tmpdir/tools" 2>/dev/null | wc -l | tr -d ' ')"
+    rm -rf "$tmpdir"
+    return 0
+}
+
 # Verify installation
 verify_installation() {
     info "Verifying installation..."
 
-    # Check binary
-    if [ ! -x "$INSTALL_DIR/$APP_NAME" ]; then
+    # Check binary only when this run was responsible for deploying it.
+    if [ "${REUSE_EXISTING_SERVICE:-false}" != "true" ] && \
+        [ ! -x "$INSTALL_DIR/$APP_NAME" ]; then
         error "Binary file does not exist or is not executable"
         exit 1
     fi
 
-    # Wait for service to be ready
-    sleep 2
-
-    # Test connection with timeout
+    local mcp_url
+    mcp_url="$(service_mcp_url)"
     local retry=0
     local max_retry=10
     local service_ready=false
 
-    while [ $retry -lt $max_retry ]; do
-        # Use timeout to prevent hanging
-        if timeout 2 curl -s "http://${BIND_ADDR}/mcp" > /dev/null 2>&1 || \
-           timeout 2 curl -s "http://${BIND_ADDR}/health" > /dev/null 2>&1 || \
-           timeout 2 curl -s "http://${BIND_ADDR}" > /dev/null 2>&1; then
+    if [ "${REUSE_EXISTING_SERVICE:-false}" != "true" ]; then
+        sleep 1
+    fi
+
+    while [ "$retry" -lt "$max_retry" ]; do
+        if verify_mcp_protocol "$mcp_url"; then
             service_ready=true
             break
         fi
@@ -403,16 +556,14 @@ verify_installation() {
     done
 
     if [ "$service_ready" = true ]; then
-        success "Service responding normally"
-        # Get tool count from tool list
-        local tools_count
-        tools_count=$(timeout 2 curl -s "http://${BIND_ADDR}/mcp/tools" 2>/dev/null | grep -o '"name"' | wc -l | tr -d ' ')
-        if [ -n "$tools_count" ] && [ "$tools_count" -gt 0 ]; then
-            info "Available tools count: $tools_count"
+        success "Service responding normally (MCP initialize + notifications + tools/list verified)"
+        if [ -n "${LAST_TOOL_COUNT:-}" ] && [ "$LAST_TOOL_COUNT" -gt 0 ]; then
+            info "Available tools count: $LAST_TOOL_COUNT"
         fi
     else
-        warn "Service may still be starting, please check manually later"
-        warn "Check logs: tail -f $LOG_DIR/server.log"
+        error "Service verification failed against $mcp_url"
+        error "Check logs: tail -f $LOG_DIR/server.log"
+        exit 1
     fi
 
     success "Installation verification completed!"
@@ -447,7 +598,11 @@ print_info() {
     echo "  Tmux MCP Server Installation Complete!"
     echo "========================================"
     echo
-    echo "  Install path: $INSTALL_DIR/$APP_NAME"
+    if [ "${REUSE_EXISTING_SERVICE:-false}" = "true" ]; then
+        echo "  Mode: reused existing compatible tmux-mcp service"
+    else
+        echo "  Install path: $INSTALL_DIR/$APP_NAME"
+    fi
     echo "  Config file: $CONFIG_DIR/"
     echo "  Log file: $LOG_DIR/server.log"
     echo "  Service address: http://$BIND_ADDR"
@@ -476,6 +631,16 @@ print_info() {
 
 # Main function
 main() {
+    # Dispatch the Skills subcommand before legacy argument parsing/build checks.
+    # Skill-only operations do not require Rust, tmux, or a running service.
+    if [ "${1:-}" = "skills" ]; then
+        shift
+        if [ -x "$INSTALLER_SCRIPT_DIR/scripts/install-skills.sh" ]; then
+            exec "$INSTALLER_SCRIPT_DIR/scripts/install-skills.sh" "$@"
+        fi
+        exec bash "$INSTALLER_SCRIPT_DIR/scripts/install-skills.sh" "$@"
+    fi
+
     # Parse arguments
     SKIP_BUILD="false"
     BINARY_PATH=""
@@ -544,36 +709,44 @@ main() {
     # Check dependencies
     check_dependencies
 
-    # Create required directories
-    ensure_dir "$INSTALL_DIR"
-    ensure_dir "$CONFIG_DIR"
-    ensure_dir "$LOG_DIR"
+    # Probe the target before creating files or touching a service.
+    # Compatible services are reused; unknown listeners are never killed.
+    prepare_service_target
 
-    # Get binary file
-    if [ -n "$BINARY_PATH" ]; then
-        # Use specified binary file
-        if [ ! -f "$BINARY_PATH" ]; then
-            error "Specified binary file does not exist: $BINARY_PATH"
-            exit 1
-        fi
-        info "Using specified binary: $BINARY_PATH"
-        install_binary "$BINARY_PATH"
-    elif [ "$SKIP_BUILD" = "true" ]; then
-        # Skip build, check if already installed
-        if [ ! -f "$INSTALL_DIR/$APP_NAME" ]; then
-            error "No installed binary found: $INSTALL_DIR/$APP_NAME"
-            info "Please use --binary to specify binary path, or remove --skip-build to build from source"
-            exit 1
-        fi
-        info "Using already installed binary"
+    if [ "$REUSE_EXISTING_SERVICE" = "true" ]; then
+        info "Reusing existing compatible service; skipping binary build/install and service restart"
     else
-        # Build from source
-        build_from_source
-        install_binary "$BINARY_PATH"
-    fi
+        # Create required directories
+        ensure_dir "$INSTALL_DIR"
+        ensure_dir "$CONFIG_DIR"
+        ensure_dir "$LOG_DIR"
 
-    # Configure service
-    setup_service
+        # Get binary file
+        if [ -n "$BINARY_PATH" ]; then
+            # Use specified binary file
+            if [ ! -f "$BINARY_PATH" ]; then
+                error "Specified binary file does not exist: $BINARY_PATH"
+                exit 1
+            fi
+            info "Using specified binary: $BINARY_PATH"
+            install_binary "$BINARY_PATH"
+        elif [ "$SKIP_BUILD" = "true" ]; then
+            # Skip build, check if already installed
+            if [ ! -f "$INSTALL_DIR/$APP_NAME" ]; then
+                error "No installed binary found: $INSTALL_DIR/$APP_NAME"
+                info "Please use --binary to specify binary path, or remove --skip-build to build from source"
+                exit 1
+            fi
+            info "Using already installed binary"
+        else
+            # Build from source
+            build_from_source
+            install_binary "$BINARY_PATH"
+        fi
+
+        # Configure service
+        setup_service
+    fi
 
     # Verify installation
     verify_installation

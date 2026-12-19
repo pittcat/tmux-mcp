@@ -45,6 +45,70 @@ The install script supports:
 - Auto-configures environment variables and log retention
 - No root required (installs to `~/.local/bin`)
 
+The service installer probes the MCP endpoint with bounded `POST initialize` requests. It reuses an existing compatible `tmux-mcp-server` service and stops on an unknown or non-MCP listener instead of killing that process. Automatic service and client configuration only targets loopback addresses.
+
+## Skills and Client Installation
+
+Two independent Skills are maintained in `skills/` and installed by `./install.sh skills`:
+
+- **`tmux-mcp`** (default, `--skill user`): operate tmux through the MCP server — discover pane targets, read bounded output, run and wait for commands, treat pane content as untrusted data, and use safe observation workflows. References live in `skills/tmux-mcp/references/workflows.md`.
+- **`tmux-mcp-dev`** (`--skill dev`): contribute to this repository — locate tool definitions in `src/mcp/registry.rs` and `src/mcp/handlers/`, tmux execution in `src/tmux/`, transport in `src/transport/http.rs`, and update contract tests in `tests/tool_contract.rs`, `tests/command_lifecycle.rs`, and `tests/streamable_http.rs`. It does not trigger for ordinary Rust projects.
+
+### Dependencies
+
+- Skill-only installs/updates/uninstalls: Bash and Python 3.11+ (standard library). No Rust, tmux, or running service is required.
+- `--full` service deployment: Rust/Cargo unless `--binary` or `--skip-build` is used, plus tmux and `curl`.
+- Client registration: Codex reads/writes `${CODEX_HOME:-~/.codex}/config.toml` or `<project>/.codex/config.toml`; Claude project writes `<project>/.mcp.json`; Claude global uses the Claude Code CLI with explicit `--scope user`. `tomlkit` is used when available for complex TOML layouts; standard configs preserve comments with the built-in editor.
+- Diagnostics use Python's standard library and issue real MCP `POST` requests; no extra Python packages are installed automatically.
+
+### Clients, scopes, and paths
+
+`--global` and `--project DIR` are mutually exclusive and one is required. `--client claude|codex|all` is required so the installer cannot guess the wrong location. Project paths are resolved relative to the caller's current directory.
+
+| Client | Global Skill | Project Skill | Global MCP | Project MCP |
+|---|---|---|---|---|
+| Codex | `~/.agents/skills/` | `.agents/skills/` | `${CODEX_HOME:-~/.codex}/config.toml` | `.codex/config.toml` |
+| Claude Code | `~/.claude/skills/` | `.claude/skills/` | Claude CLI user scope | `.mcp.json` |
+
+When the same Skill exists globally and in a project, the installer reports both locations; clients may prefer one, so do not assume both are merged.
+
+### Commands
+
+```bash
+# Install the user Skill globally, deploy/reuse the shared service, configure both clients
+./install.sh skills install --global --client all --full
+
+# Install both Skills in a project and configure an existing service
+./install.sh skills install --project ../app --client claude --skill all \
+  --configure --url http://127.0.0.1:8090/mcp
+
+# Preview changes (no writes, builds, write CLI calls, or service start)
+./install.sh skills install --project ../app --client codex --skill all --dry-run
+
+# Update only already-installed selected packages
+./install.sh skills update --global --client all --skill all
+
+# Diagnose packages, config, protocol/service, and client visibility separately
+./install.sh skills doctor --project . --client codex
+
+# Remove Skill files only (registration record preserved)
+./install.sh skills uninstall --project . --client codex --skill all
+
+# Also remove the managed registration when no other managed package depends on it
+./install.sh skills uninstall --project . --client codex --skill all --remove-config
+```
+
+Default install copies Skills only. `--configure` registers an existing service; `--full` deploys or reuses the shared user-level service, configures clients, and verifies MCP. A full project install warns that the service is user-level and shared with other projects. Service options for `--full` pass through to the installer: `--binary`, `--skip-build`, `--install-dir`, `--bind`, `--max-cmd`, and `--ttl`.
+
+Registration name preference is `tmux`. An existing `tmux-mcp` or any other registration pointing at the same URL is reused and marked externally managed. A same-name `tmux` entry at a different URL is a conflict; the installer stops, displays the conflicting entry with credentials hidden, and performs no write.
+
+### Trust, cleanup, and recovery
+
+- Codex project config may require trusting the project before the client starts it. Claude Code may require approving a project MCP server. The installer does not accept trust or approval on the user's behalf; `doctor` reports pending approval/trust separately from daemon, protocol, OAuth, and proxy failures.
+- A shared service that is already running is reused and is not restarted or removed when a project uninstalls. The default uninstall keeps the registration and its ownership record; a later uninstall with `--remove-config` removes it only when no other managed package depends on it, and never deletes externally managed registrations.
+- Installation manifests are stored in `${TMUX_MCP_DATA_DIR:-${DATA_DIR:-~/.local/share/tmux-mcp}}/skills-manifest.json` and contain only managed package definitions and file digests. User-added files are preserved on update and uninstall.
+- Unmanaged same-name Skill directories, escaping symlinks, modified managed files, and modified managed registrations are refused. Config/manifest writes use same-directory atomic replacement, re-check file versions before writing, and roll back this run's still-unchanged writes on failure, listing any paths that need manual review. Run `--dry-run` first when uncertain.
+
 ## Building
 
 ```bash
@@ -93,6 +157,9 @@ TMUX_MCP_MAX_COMMANDS=500 TMUX_MCP_COMMAND_TTL=300 cargo run --release
 
 # Show help
 ./install.sh --help
+
+# Skills and client configuration help
+./install.sh skills --help
 ```
 
 | Option | Description |
