@@ -9,6 +9,7 @@ use tracing::info;
 use crate::config::Config;
 use crate::state::command_registry::CommandRegistry;
 
+mod cli;
 mod config;
 mod error;
 mod limits;
@@ -20,6 +21,15 @@ mod transport;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    match cli::try_run(std::env::args().skip(1)) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("tmux-mcp-server: {error}");
+            std::process::exit(2);
+        }
+    }
+
     let log_dir = logging::default_log_dir();
     let logging_guard = logging::init_logging(log_dir, true);
     logging::start_log_cleanup_task(logging_guard.cleanup_state());

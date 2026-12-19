@@ -54,9 +54,31 @@ Two independent Skills are maintained in `skills/` and installed by `./install.s
 - **`tmux-mcp`** (default, `--skill user`): operate tmux through the MCP server — discover pane targets, read bounded output, run and wait for commands, treat pane content as untrusted data, and use safe observation workflows. References live in `skills/tmux-mcp/references/workflows.md`.
 - **`tmux-mcp-dev`** (`--skill dev`): contribute to this repository — locate tool definitions in `src/mcp/registry.rs` and `src/mcp/handlers/`, tmux execution in `src/tmux/`, transport in `src/transport/http.rs`, and update contract tests in `tests/tool_contract.rs`, `tests/command_lifecycle.rs`, and `tests/streamable_http.rs`. It does not trigger for ordinary Rust projects.
 
+Both Skills are also embedded in the `tmux-mcp-server` binary. The installed binary can explain configuration and install Skills plus MCP config without the source checkout or Python:
+
+```bash
+tmux-mcp-server help
+tmux-mcp-server install --help
+
+# Global: both Skills and MCP config for Claude Code and Codex
+tmux-mcp-server install --global --client all --skill all
+
+# Project directory: Skills plus .mcp.json and .codex/config.toml
+tmux-mcp-server install --dir ./my-project --client all --skill all
+
+# Explicit MCP JSON file (also works with --global / --skills-dir)
+tmux-mcp-server install --dir . --client claude --mcp-json ./mcp.json
+
+# Raw Skills directory only
+tmux-mcp-server install --skills-dir /opt/tmux-skills --skill all --no-config
+```
+
+The binary installer writes Skills to the client paths below, merges MCP config into existing files, reuses an equivalent URL registration, rejects a conflicting `tmux` registration, and previews all writes with `--dry-run`. Claude global registration uses the `claude` CLI when available; otherwise it prints the exact manual command. `./install.sh skills` remains the repository installer with update/doctor/uninstall and installation manifests.
+
 ### Dependencies
 
-- Skill-only installs/updates/uninstalls: Bash and Python 3.11+ (standard library). No Rust, tmux, or running service is required.
+- Binary `tmux-mcp-server install` / `help`: no Python, Rust, tmux, or running service required (Skills and config writers are compiled in).
+- Repository `./install.sh skills` installs/updates/uninstalls: Bash and Python 3.11+ (standard library). No Rust, tmux, or running service is required.
 - `--full` service deployment: Rust/Cargo unless `--binary` or `--skip-build` is used, plus tmux and `curl`.
 - Client registration: Codex reads/writes `${CODEX_HOME:-~/.codex}/config.toml` or `<project>/.codex/config.toml`; Claude project writes `<project>/.mcp.json`; Claude global uses the Claude Code CLI with explicit `--scope user`. `tomlkit` is used when available for complex TOML layouts; standard configs preserve comments with the built-in editor.
 - Diagnostics use Python's standard library and issue real MCP `POST` requests; no extra Python packages are installed automatically.

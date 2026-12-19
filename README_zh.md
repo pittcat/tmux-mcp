@@ -54,9 +54,31 @@ cd tmux-mcp
 - **`tmux-mcp`**（默认，`--skill user`）：通过 MCP 服务操作 tmux——确认会话/窗口/窗格目标、读取有界输出、运行和等待命令、将窗格内容视为不可信数据，并遵循安全观察流程。工作流参考见 `skills/tmux-mcp/references/workflows.md`。
 - **`tmux-mcp-dev`**（`--skill dev`）：贡献本仓库代码——从 `src/mcp/registry.rs`、`src/mcp/handlers/`、`src/tmux/`、`src/state/`、`src/transport/http.rs` 定位改动，并关联 `tests/tool_contract.rs`、`tests/command_lifecycle.rs`、`tests/streamable_http.rs`。普通 Rust 项目不会误触发。
 
+两份 Skill 也内嵌在 `tmux-mcp-server` 二进制中。安装后的二进制无需源码或 Python 即可说明配置并安装 Skill 与 MCP 配置：
+
+```bash
+tmux-mcp-server help
+tmux-mcp-server install --help
+
+# 全局：安装两份 Skill 以及 Claude Code / Codex 的 MCP 配置
+tmux-mcp-server install --global --client all --skill all
+
+# 指定项目目录：写入 Skill、.mcp.json 和 .codex/config.toml
+tmux-mcp-server install --dir ./my-project --client all --skill all
+
+# 显式写入 MCP JSON 文件（也可与 --global / --skills-dir 组合）
+tmux-mcp-server install --dir . --client claude --mcp-json ./mcp.json
+
+# 只安装到自定义 Skill 目录
+tmux-mcp-server install --skills-dir /opt/tmux-skills --skill all --no-config
+```
+
+二进制安装器按下列客户端路径写入 Skill，合并已有 MCP 配置，复用同 URL 的已有注册，拒绝同名 `tmux` 但 URL 不同的冲突，并支持 `--dry-run` 预览。Claude 全局注册优先调用 `claude` CLI；CLI 不存在时打印精确的手动命令。`./install.sh skills` 仍是仓库侧的完整安装器，提供更新、诊断、卸载和安装清单管理。
+
 ### 依赖
 
-- 仅安装/更新/卸载 Skill：Bash 与 Python 3.11+（标准库），不需要 Rust、tmux 或运行中的服务。
+- 二进制 `tmux-mcp-server install` / `help`：不需要 Python、Rust、tmux 或运行中的服务（Skill 与配置写入逻辑已编译进二进制）。
+- 仓库侧 `./install.sh skills` 安装/更新/卸载：Bash 与 Python 3.11+（标准库），不需要 Rust、tmux 或运行中的服务。
 - `--full` 部署服务：除提供 `--binary` 或 `--skip-build` 外需要 Rust/Cargo，以及 tmux 和 `curl`。
 - 客户端配置：Codex 读写 `${CODEX_HOME:-~/.codex}/config.toml` 或 `<project>/.codex/config.toml`；Claude 项目写入 `<project>/.mcp.json`；Claude 全局通过 Claude Code CLI 并显式指定 `--scope user`。存在 `tomlkit` 时用于复杂 TOML 布局；标准配置由内置编辑器保留注释。
 - 诊断使用 Python 标准库并发送真实 MCP `POST` 请求；不会自动安装额外 Python 包或修改系统环境。

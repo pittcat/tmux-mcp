@@ -74,6 +74,11 @@ Skills and client configuration (requires Python 3.11+):
     Run `./install.sh skills --help` for full details. Scope and client must be
     explicit. Skill-only installs need no Rust, tmux, or running service.
 
+Binary built-in help and installer (no Python or source checkout required):
+    tmux-mcp-server help
+    tmux-mcp-server install --global --client all --skill all
+    tmux-mcp-server install --dir DIR --client all --skill all --mcp-json FILE
+
 Examples:
     # Build from source and install the service
     ./install.sh

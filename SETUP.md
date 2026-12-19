@@ -2,6 +2,26 @@
 
 本指南覆盖本地 tmux-mcp 服务安装、两份 Skill 的分发、Claude Code / Codex 客户端配置、诊断、升级与清理。
 
+## 二进制内置帮助与安装
+
+安装后的 `tmux-mcp-server` 已内嵌两份 Skill（`tmux-mcp`、`tmux-mcp-dev`）和配置写入逻辑，不依赖源码目录或 Python：
+
+```bash
+tmux-mcp-server help                    # 完整说明服务配置、Skill 与客户端路径
+tmux-mcp-server install --help          # 安装选项
+
+tmux-mcp-server install --global --client all --skill all
+tmux-mcp-server install --dir ./my-project --client claude --skill all
+tmux-mcp-server install --dir . --client all --mcp-json ./mcp.json
+tmux-mcp-server install --skills-dir /opt/tmux-skills --skill all --no-config
+```
+
+- 默认作用域为 `--global`；`--dir DIR` 必须指向已存在目录；`--skills-dir DIR` 直接写入 `DIR/<skill-name>/`。
+- `--dir` 会写入 `<DIR>/.claude/skills/`、`<DIR>/.agents/skills/`、`<DIR>/.mcp.json`、`<DIR>/.codex/config.toml`。
+- `--mcp-json FILE` 额外写入/合并标准 `{"mcpServers": {"tmux": {"type": "http", "url": ...}}}` JSON。
+- 同 URL 的已有注册会复用；同名 `tmux` 指向不同 URL 会停止且不覆盖；`--dry-run` 只预览不写入。
+- 仓库侧 `./install.sh skills` 继续提供 update / doctor / uninstall 与安装清单管理。
+
 ## 依赖
 
 | 操作 | 必需依赖 |

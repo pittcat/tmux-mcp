@@ -1,5 +1,6 @@
 //! tmux-mcp-server: MCP server for tmux session management via HTTP
 
+pub mod cli;
 pub mod config;
 pub mod error;
 pub mod limits;
