@@ -125,3 +125,15 @@ R4. 保留默认工具权限。使用者能区分工具关闭、目标不存在�
 - `src/tmux/safety.rs` 改为失败关闭：`caller.inside_tmux` 时先核实目标 socket（失败即拒绝），规范化 socket 路径比较区分守护进程所在 server 与其他 server（去掉同名 basename 回退），daemon pane 缺失即拒绝。session 保护显式 `list-windows` 枚举全部窗口并逐窗口 `list-panes` 检查全部 pane（含非活动窗口与非活动 pane），window 保护列出窗口内全部 pane；查询失败、坏 ID 行均拒绝不跳过。
 - 隔离测试 `tests/teardown_and_visibility.rs` 覆盖：仅 `TMUX_MCP_TOOLS=kill-session` 时只删 A 目标 session、A 其余 7 个及 B 全部 8 个（含同 ID 同名称）完整保留，REST 直接调用与 batch 一致；排除优先级与 MCP/REST/batch/initialize 一致；非活动窗口内非活动 pane 自保护、同 ID 不同 server 不误伤；`list-windows`/`display-message`/`list-panes` 失败及缺 `TMUX_PANE` 时拒绝。另加规范化 socket 单测。
 - 文档更新：`README.md`、`README_zh.md`（含只开放 kill-session 示例、服务重启与客户端 `tools/list` 刷新说明、launchd 远程 pane 不可识别边界、禁止反复 `exit` 关会话、`socketPath`/`socketName`、严格解析与游标 v2 迁移示例、子解释器兼容说明）、`install.sh` 帮助与 unit/plist 注释、`src/cli/help.rs`、`skills/tmux-mcp`（含 workflows v2 示例）和 `skills/tmux-mcp-dev`（修正 `toolset.rs` 路径与共享判定）。`validate-skills.py`、pytest 技能测试、clippy 和全量 `cargo test --workspace` 通过。
+
+### 发布门槛实测结果（macOS 27.3.1 arm64 / tmux 3.6a / zsh 5.9 / bash 3.2.57 / fish 4.5.0）
+
+- 顺序定向套件全部通过：`parser_contract`+`service_contract`+`agent_unit`+`agent_tools`+`command_lifecycle`+`config_env`，以及 `tool_contract`+`resource_contract`+`protocol_parity`+`streamable_http`+`multi_client_http`+`tmux_timeout_regression`。
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过（Cargo.toml 原有未直接引用依赖 warning 非 rustc/clippy lint）；`cargo build --release` 通过；`cargo test --workspace` 全量通过（29 个测试目标全 ok）。
+- 当前仓库 `#[ignore]` 用例数为 0（U0 的两个复现样本已在 U1 解除并纳入常规套件）；执行 `cargo test --workspace -- --ignored` 通过，实际执行 ignored 用例 0 个，无跳过项。
+- 临时 launchd 用户服务（独立 label `local.tmux-mcp.gate.<pid>`、独立空闲端口、`TMUX_TMPDIR` 临时目录、`TMUX_MCP_SOCKET_PATH` 固定 A socket、`LC_ALL=C` 服务环境）完成 R1–R4 与重载后复验，验收后 `launchctl bootout` 与临时 socket `kill-server` 全部清理：
+  - R1：A 的 MCP `list-sessions` 与直接 CLI 单字段查询的 ID 集合与精确名称一致，MCP `resources/list` 的 pane 集合与 A 的 CLI pane 集合一致（只含 A，无 B）。
+  - R2：`list-servers` 返回的 `target.socketPath` 可直接复用；`sessionId`+冲突 `sessionName` 返回 `target_conflict` 且 A/B 零写入；对 A 建窗口后 B 窗口数不变。
+  - R3：`run-command` 退出码 7 与输出确认，`snapshot-pane` 的 `id`/`pane_id`/宽/高/PID 与独立 CLI 一致，异步 `execute-command` 回执退出码 7。
+  - R4：默认四个 kill 工具在 `tools/list` 不可见且直接调用返回 `-32601`（工具关闭），与 `session_not_found`（目标不存在）区分。服务重载 `TMUX_MCP_TOOLS=kill-session` 后新客户端 `tools/list` 只多开放 `kill-session`；设置 `TMUX_MCP_MAX_RESPONSE_BYTES=600` 后长错误文本被截断至 413 字节，且 `_meta["tmuxMcp/errorType"]="session_not_found"` 仍完整保留。
+- 顺带修复门槛暴露的两处测试/映射问题：`tests/tmux_timeout_regression.rs` 子进程未设 `kill_on_drop` 且 `fake_tmux_hang.sh` 未 `exec` 导致孤儿 bash/sleep 与偶发回收挂起（已修复并复跑稳定通过）；`client.rs` 把 `error connecting to` 归入 `TmuxNotAvailable`（503），`streamable_http` 测试配置非存在临时 socket 路径不再只读触碰默认 server。

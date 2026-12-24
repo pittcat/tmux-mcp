@@ -223,7 +223,10 @@ fn map_failure(stdout: &str, stderr: &str) -> TmuxMcpError {
         stderr.to_string()
     };
 
-    if err_msg.contains("no server running") || err_msg.contains("no such server") {
+    if err_msg.contains("no server running")
+        || err_msg.contains("no such server")
+        || err_msg.contains("error connecting to")
+    {
         TmuxMcpError::TmuxNotAvailable
     } else if err_msg.contains("can't find session") || err_msg.contains("no such session") {
         TmuxMcpError::SessionNotFound(err_msg)

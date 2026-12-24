@@ -1,4 +1,3 @@
 #!/bin/bash
-# Fake tmux that hangs indefinitely
-# Used for testing timeout behavior
-sleep 3600
+# Fake tmux that hangs indefinitely (exec so killing this PID kills sleep too)
+exec sleep 3600

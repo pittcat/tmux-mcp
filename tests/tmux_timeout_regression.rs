@@ -13,7 +13,7 @@ use tokio::time::timeout;
 async fn test_tmux_command_timeout_terminates_process() {
     // This test verifies that a hanging process is terminated after timeout
     let mut cmd = Command::new("sleep");
-    cmd.arg("3600"); // Would hang for 1 hour
+    cmd.arg("3600").kill_on_drop(true); // Would hang for 1 hour
 
     let timeout_duration = Duration::from_secs(1);
 
@@ -27,6 +27,7 @@ async fn test_tmux_command_timeout_terminates_process() {
 async fn test_fake_tmux_hang_script_times_out() {
     // Test the fake hang script with a short timeout
     let mut cmd = Command::new("./tests/support/fake_tmux_hang.sh");
+    cmd.kill_on_drop(true);
     let timeout_duration = Duration::from_secs(1);
 
     let result = timeout(timeout_duration, cmd.output()).await;
@@ -39,10 +40,11 @@ async fn test_fake_tmux_hang_script_times_out() {
 async fn test_fake_tmux_error_script_returns_error() {
     // Test the fake error script
     let mut cmd = Command::new("./tests/support/fake_tmux_error.sh");
+    cmd.kill_on_drop(true);
 
-    let result = cmd
-        .output()
+    let result = timeout(Duration::from_secs(5), cmd.output())
         .await
+        .expect("Fake error script should not hang")
         .expect("Failed to execute fake error script");
 
     // Should exit with error
@@ -62,6 +64,7 @@ async fn test_multiple_hanging_commands_can_be_started_concurrently() {
         .map(|_| {
             tokio::spawn(async {
                 let mut cmd = Command::new("./tests/support/fake_tmux_hang.sh");
+                cmd.kill_on_drop(true);
                 let result = timeout(Duration::from_secs(2), cmd.output()).await;
                 result.is_err() // We expect timeout
             })

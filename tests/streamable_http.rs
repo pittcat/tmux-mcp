@@ -10,7 +10,9 @@ use tokio::net::TcpListener;
 
 async fn spawn_protocol_server() -> (String, tokio::task::JoinHandle<()>) {
     let registry = Arc::new(CommandRegistry::new(100, 600));
-    let app: Router = transport::create_transport_router(registry, Arc::new(Config::default()));
+    let mut config = Config::default();
+    config.socket_path = Some("/tmp/tmux-mcp-protocol-test-unused.sock".to_string());
+    let app: Router = transport::create_transport_router(registry, Arc::new(config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
