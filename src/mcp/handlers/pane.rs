@@ -235,6 +235,7 @@ pub async fn handle_display_message(runtime: &ToolRuntime, args: &Value) -> Resu
             &["display-message", "-p", "-t", &pane_id, &format_string],
         )
         .await?;
+    let value = crate::tmux::client::strip_one_eol(value);
     Ok(CallToolResult::ok_text(
         value.clone(),
         Some(json!({"pane_id": pane_id, "value": value})),
@@ -327,7 +328,7 @@ pub async fn handle_search_panes(runtime: &ToolRuntime, args: &Value) -> Result<
     for pane in panes {
         let start_value = content_start.map(|v| v.to_string());
         let end_value = content_end.map(|v| v.to_string());
-        let mut argv = vec!["capture-pane", "-p", "-J", "-t", pane.id.as_str()];
+        let mut argv = vec!["capture-pane", "-p", "-J", "-N", "-t", pane.id.as_str()];
         if let Some(value) = start_value.as_deref() {
             argv.push("-S");
             argv.push(value);

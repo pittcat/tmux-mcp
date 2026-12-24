@@ -49,6 +49,7 @@ pub fn build_argv(target: &TmuxTarget, args: &[&str]) -> Vec<String> {
         }
         None => {}
     }
+    argv.push("-u".to_string());
     argv.extend(args.iter().map(|arg| (*arg).to_string()));
     argv
 }
@@ -68,7 +69,30 @@ pub fn escape_tmux_format(value: &str) -> String {
     value.replace('#', "##")
 }
 
+pub fn strip_one_eol(mut value: String) -> String {
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    value
+}
+
+fn decode_stdout(bytes: &[u8], operation: &str) -> Result<String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| TmuxMcpError::TmuxFormatError {
+        operation: operation.to_string(),
+        line: None,
+        expected_fields: 0,
+        actual_fields: 0,
+        reason: "stdout is not valid UTF-8".to_string(),
+        suggestion: "Ensure tmux runs with -u and the client locale supports UTF-8.".to_string(),
+    })
+}
+
 fn map_failure(stdout: &str, stderr: &str) -> TmuxMcpError {
+    let stdout = stdout.trim_end_matches(['\r', '\n']);
+    let stderr = stderr.trim_end_matches(['\r', '\n']);
     let err_msg = if stderr.is_empty() {
         stdout.to_string()
     } else {
@@ -96,6 +120,9 @@ impl TmuxClient {
     pub fn command(&self, target: &TmuxTarget, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.args(build_argv(target, args));
+        if target.socket.is_some() {
+            cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+        }
         cmd.kill_on_drop(true);
         cmd
     }
@@ -124,14 +151,15 @@ impl TmuxClient {
             Err(_) => return Err(TmuxRunError::Timeout),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stdout = decode_stdout(&output.stdout, args.first().copied().unwrap_or("tmux"))
+            .map_err(TmuxRunError::Tmux)?;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
         if !output.status.success() {
             return Err(TmuxRunError::Tmux(map_failure(&stdout, &stderr)));
         }
 
-        Ok(stdout.trim().to_string())
+        Ok(stdout)
     }
 
     pub async fn run(&self, target: &TmuxTarget, args: &[&str]) -> Result<String> {
@@ -193,13 +221,13 @@ impl TmuxClient {
             Err(_) => return Err(TmuxMcpError::TmuxTimeout(10)),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stdout = decode_stdout(&output.stdout, args.first().copied().unwrap_or("tmux"))?;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
         if !output.status.success() {
             return Err(map_failure(&stdout, &stderr));
         }
 
-        Ok(stdout.trim().to_string())
+        Ok(stdout)
     }
 }

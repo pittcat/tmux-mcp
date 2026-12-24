@@ -111,7 +111,7 @@ async fn capture_all_rows(
     let out = client
         .run(
             target,
-            &["capture-pane", "-p", "-J", "-t", pane_id, "-S", "-"],
+            &["capture-pane", "-p", "-J", "-N", "-t", pane_id, "-S", "-"],
         )
         .await?;
     Ok(crate::tmux::pane_state::parse_capture_output(&out))

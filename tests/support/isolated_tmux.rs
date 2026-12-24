@@ -215,9 +215,7 @@ impl IsolatedTmux {
                 json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"isolated-test","version":"1"}}),
             )
             .await;
-        handle
-            .rpc_raw("notifications/initialized", json!({}))
-            .await;
+        handle.rpc_raw("notifications/initialized", json!({})).await;
         handle
     }
 }
@@ -307,7 +305,11 @@ impl Drop for McpHandle {
 }
 
 pub fn real_tmux_bin() -> String {
-    for candidate in ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"] {
+    for candidate in [
+        "/opt/homebrew/bin/tmux",
+        "/usr/local/bin/tmux",
+        "/usr/bin/tmux",
+    ] {
         if Path::new(candidate).exists() {
             return candidate.to_string();
         }

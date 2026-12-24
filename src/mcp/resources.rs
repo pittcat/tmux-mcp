@@ -59,32 +59,41 @@ pub async fn list_resources(state: &TransportState) -> Result<Value> {
         "application/json",
     )];
 
-    if let Ok(sessions) = service::list_sessions(&runtime.client, &target).await {
-        for session in sessions {
-            let Ok(windows) =
-                service::list_windows(&runtime.client, &target, Some(&session.id)).await
-            else {
-                continue;
-            };
-            for window in windows {
-                let Ok(panes) =
-                    service::list_panes(&runtime.client, &target, Some(&window.id)).await
+    match service::list_sessions(&runtime.client, &target).await {
+        Ok(sessions) => {
+            let windows = service::list_windows(&runtime.client, &target, None).await?;
+            let panes = service::list_panes(&runtime.client, &target, None).await?;
+            let session_names: std::collections::HashMap<&str, &str> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), s.name.as_str()))
+                .collect();
+            let window_sessions: std::collections::HashMap<&str, &str> = windows
+                .iter()
+                .map(|w| (w.id.as_str(), w.session_id.as_str()))
+                .collect();
+            for pane in &panes {
+                let Some(session_name) = window_sessions
+                    .get(pane.window_id.as_str())
+                    .and_then(|sid| session_names.get(sid))
                 else {
-                    continue;
-                };
-                for pane in panes {
-                    resources.push(resource(
-                        format!("tmux://panes/{}/content", pane.id),
-                        format!("Pane: {} - {} {}", session.name, pane.id, pane.title),
-                        format!(
-                            "Content from pane {} - {} in session {}",
-                            pane.id, pane.title, session.name
-                        ),
-                        "text/plain",
+                    return Err(TmuxMcpError::TmuxError(
+                        "pane references a window or session missing from the same enumeration"
+                            .to_string(),
                     ));
-                }
+                };
+                resources.push(resource(
+                    format!("tmux://panes/{}/content", pane.id),
+                    format!("Pane: {} - {} {}", session_name, pane.id, pane.title),
+                    format!(
+                        "Content from pane {} - {} in session {}",
+                        pane.id, pane.title, session_name
+                    ),
+                    "text/plain",
+                ));
             }
         }
+        Err(TmuxMcpError::TmuxNotAvailable) => {}
+        Err(err) => return Err(err),
     }
 
     state.command_registry.cleanup_expired();

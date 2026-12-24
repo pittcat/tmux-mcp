@@ -94,3 +94,11 @@ R4. 保留默认工具权限。使用者能区分工具关闭、目标不存在�
 - 已固化的失败样本（`#[ignore]` 在对应单元解除并转绿）：
   - `mcp_under_c_locale_returns_all_8_sessions_without_replacing_delimiters`：U0 下 `LC_ALL=C` 的 MCP `list-sessions` 返回 0 条（期望 8）。
   - `one_bad_line_among_eight_fails_list_and_find_session`：U0 下 7 好 1 坏 fixture 返回 7 条成功结果（期望格式错误），`find-session` 同样复用该不完整列表。
+
+### U1
+
+- `TmuxClient` 在 `build_argv` 统一注入全局 `-u`（普通、限时、stdin 及 pane 内回执命令共用），显式 socket 时清除子进程 `TMUX`/`TMUX_PANE`；stdout 按严格 UTF-8 解码且不再 `.trim()`。抓屏加 `-N` 保留行尾空白，`parse_capture_output` 仅去掉协议末尾换行对应的空元素。
+- 固定 `␞` 分隔符替换为每次请求生成的随机 ASCII 边界（`~tmx<hex>~`），集中字段定义。列表、split、pane info、pane state、history limit、server identity 全部返回结构化 `tmux_format_error`（`_meta` 带 `operation`、`line`、`expectedFields`、`actualFields`、`suggestion`，不记录标题/命令/屏幕原文）。布尔只接受 `0/1`，ID 校验 `$N/@N/%N` 完整形态，`pane_mode` 与 `scroll_position` 空值语义单独说明处理，合法 `0` 与缺列区分。
+- `read_pane_snapshot` 前后复核 server 身份（socket/pid/start_time/version）与 pane ID/PID/窗口/session/尺寸/存活状态，不一致重试 3 次后返回 `snapshot_unstable`；保留 `id` 并增加相等断言约束的 `pane_id` 别名。server identity 改用 `display-message -p`（支持零会话 server），`session_count` 由严格 `list-sessions` 独立得出。资源枚举改为整次读取并传播格式错误，仅服务器未运行（`TmuxNotAvailable`）保留基础资源项。
+- 顺带修复 U0 发现的 `tests/agent_tools.rs` 依赖裸 `TMUX_TMPDIR` 未显式指定 socket 的问题（改为显式 `-S` 与 `TMUX_MCP_SOCKET_PATH`），以及 `wait-for-text` 入口基线读取占用等待预算和循环末尾超 deadline 误报错误的问题。`location_*` 审计夹具改为兼容 `-u` 与动态分隔符。
+- 验证：两个 U1 `#[ignore]` 失败样本已解除并转绿；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo test --workspace` 全绿。

@@ -402,7 +402,10 @@ async fn case_04_at_t04_readonly_two_clients_and_timeout_injection() {
         "queries must be read-only with whitelisted tmux subcommands: {audit_lines:?}"
     );
 
-    assert_eq!(audit_lines, vec![clean_call(), clean_call()]);
+    assert_eq!(audit_lines.len(), 2);
+    assert!(audit_lines
+        .iter()
+        .all(|call| { call.len() == 5 && call[..4] == clean_call()[..4] && allowed(call) }));
     let hang_dir = env.shims("hang", true);
     let hang_mcp = spawn_mcp(&env, &hang_dir).await;
     let probe = |entry: Entry| {
@@ -430,7 +433,10 @@ async fn case_04_at_t04_readonly_two_clients_and_timeout_injection() {
     tokio::join!(probe(Entry::Rpc), probe(Entry::Legacy));
     drop(hang_mcp);
     let hang_lines = audit(&hang_dir);
-    assert_eq!(hang_lines, vec![clean_call(), clean_call()]);
+    assert_eq!(hang_lines.len(), 2);
+    assert!(hang_lines
+        .iter()
+        .all(|call| { call.len() == 5 && call[..4] == clean_call()[..4] && allowed(call) }));
     let after = env.client_states().await.unwrap();
     assert_eq!(
         verify_readonly(&before_clients, &after, &hang_lines),

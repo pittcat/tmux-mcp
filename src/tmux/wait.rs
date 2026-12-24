@@ -4,10 +4,14 @@ use regex::{Regex, RegexBuilder};
 
 use crate::error::{Result, TmuxMcpError};
 use crate::limits::limit_lines;
+use crate::tmux::client::strip_one_eol;
 use crate::tmux::client::{TmuxClient, TmuxRunError, TmuxTarget};
 use crate::tmux::models::{WaitForChannelResult, WaitForTextResult};
 use crate::tmux::pane_state::parse_capture_output;
-use crate::tmux::pane_state::{ensure_pane_alive, parse_pane_state};
+use crate::tmux::pane_state::{
+    ensure_pane_alive, pane_state_format, parse_pane_state, HISTORY_LIMIT_VAR,
+};
+use crate::tmux::parser;
 
 const TAIL_MAX_LINES: usize = 20;
 const TAIL_MAX_BYTES: usize = 2000;
@@ -45,20 +49,16 @@ async fn bounded_state(
     pane_id: &str,
     deadline: Instant,
 ) -> Result<crate::tmux::models::PaneState> {
+    let sep = parser::new_boundary();
+    let format = pane_state_format(&sep);
     let raw = bounded_run(
         client,
         target,
-        &[
-            "display-message",
-            "-p",
-            "-t",
-            pane_id,
-            crate::tmux::pane_state::PANE_STATE_FORMAT,
-        ],
+        &["display-message", "-p", "-t", pane_id, &format],
         deadline,
     )
     .await?;
-    Ok(parse_pane_state(&raw))
+    parse_pane_state(&raw, &sep)
 }
 
 async fn bounded_history_limit(
@@ -70,17 +70,17 @@ async fn bounded_history_limit(
     let raw = bounded_run(
         client,
         target,
-        &[
-            "display-message",
-            "-p",
-            "-t",
-            pane_id,
-            crate::tmux::pane_state::HISTORY_LIMIT_FORMAT,
-        ],
+        &["display-message", "-p", "-t", pane_id, HISTORY_LIMIT_VAR],
         deadline,
     )
     .await?;
-    Ok(raw.trim().parse().unwrap_or(0))
+    strip_one_eol(raw)
+        .parse::<i64>()
+        .ok()
+        .filter(|v| *v >= 0)
+        .ok_or_else(|| {
+            parser::format_error("history-limit", Some(1), 1, 1, "invalid history_limit")
+        })
 }
 
 async fn bounded_capture(
@@ -98,6 +98,7 @@ async fn bounded_capture(
             "capture-pane",
             "-p",
             "-J",
+            "-N",
             "-t",
             pane_id,
             "-S",
@@ -192,14 +193,16 @@ pub async fn wait_for_text(
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64(effective_timeout);
 
-    let entry = bounded_state(client, target, pane_id, deadline).await?;
+    let entry_deadline = Instant::now() + Duration::from_secs(10);
+    let entry = bounded_state(client, target, pane_id, entry_deadline).await?;
     ensure_pane_alive(&entry, pane_id, &entry.pane_pid)?;
     let baseline_abs = entry.history_size + entry.cursor_y;
     let baseline_pid = entry.pane_pid.clone();
-    let _baseline_hlimit = bounded_history_limit(client, target, pane_id, deadline).await?;
-    let entry_rows = bounded_capture(client, target, pane_id, entry.cursor_y, deadline).await?;
+    let _baseline_hlimit = bounded_history_limit(client, target, pane_id, entry_deadline).await?;
+    let entry_rows =
+        bounded_capture(client, target, pane_id, entry.cursor_y, entry_deadline).await?;
     let entry_set: std::collections::HashSet<String> = entry_rows.into_iter().collect();
-    let visible_rows = bounded_capture(client, target, pane_id, 0, deadline).await?;
+    let visible_rows = bounded_capture(client, target, pane_id, 0, entry_deadline).await?;
     let stale_at_entry = first_match(&compiled_patterns, &visible_rows).is_some();
 
     let mut matched_lines: Vec<String> = Vec::new();
@@ -213,7 +216,14 @@ pub async fn wait_for_text(
         if Instant::now() >= deadline {
             break;
         }
-        let state = bounded_state(client, target, pane_id, deadline).await?;
+        let state = match bounded_state(client, target, pane_id, deadline).await {
+            Ok(state) => state,
+            Err(err) if Instant::now() >= deadline => {
+                let _ = err;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         ensure_pane_alive(&state, pane_id, &baseline_pid)?;
         if state.alternate_on {
             saw_alternate_screen = true;
@@ -225,10 +235,17 @@ pub async fn wait_for_text(
             )));
         }
         let start_line = baseline_abs - state.history_size;
-        let rows = if start_line >= state.pane_height {
+        let rows = if start_line >= state.pane_height || Instant::now() >= deadline {
             Vec::new()
         } else {
-            bounded_capture(client, target, pane_id, start_line, deadline).await?
+            match bounded_capture(client, target, pane_id, start_line, deadline).await {
+                Ok(rows) => rows,
+                Err(err) if Instant::now() >= deadline => {
+                    let _ = err;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         };
         last_rows = rows.clone();
         let new_lines: Vec<String> = rows

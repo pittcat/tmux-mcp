@@ -60,7 +60,10 @@ async fn ab_servers_match_single_field_cli_and_never_cross_write() {
         &[
             "kill-session",
             "-t",
-            &env.cli_at_ok(&sock_a, &["display-message", "-p", "-t", "seed", "#{session_id}"]),
+            &env.cli_at_ok(
+                &sock_a,
+                &["display-message", "-p", "-t", "seed", "#{session_id}"],
+            ),
         ],
     );
 
@@ -72,7 +75,10 @@ async fn ab_servers_match_single_field_cli_and_never_cross_write() {
         &[
             "kill-session",
             "-t",
-            &env.cli_at_ok(&sock_b, &["display-message", "-p", "-t", "seed", "#{session_id}"]),
+            &env.cli_at_ok(
+                &sock_b,
+                &["display-message", "-p", "-t", "seed", "#{session_id}"],
+            ),
         ],
     );
 
@@ -86,14 +92,18 @@ async fn ab_servers_match_single_field_cli_and_never_cross_write() {
             .iter()
             .map(|s| s["id"].as_str().unwrap().to_string())
             .collect();
-        let expected_set: BTreeSet<String> = cli_lines(&env, socket, &["list-sessions", "-F", "#{session_id}"])
-            .into_iter()
-            .collect();
+        let expected_set: BTreeSet<String> =
+            cli_lines(&env, socket, &["list-sessions", "-F", "#{session_id}"])
+                .into_iter()
+                .collect();
         assert_eq!(mcp_ids, expected_set, "server {label} session IDs differ");
         assert_eq!(mcp_ids.len(), if label == "A" { 8 } else { 3 });
 
         for sid in &expected_set {
-            let name_from_cli = env.cli_at_ok(socket, &["display-message", "-p", "-t", sid, "#{session_name}"]);
+            let name_from_cli = env.cli_at_ok(
+                socket,
+                &["display-message", "-p", "-t", sid, "#{session_name}"],
+            );
             let info = mcp
                 .tool_ok("get-session-info", json!({"socketName": if label == "A" { "ab_alpha" } else { "ab_beta" }, "sessionId": sid}))
                 .await;
@@ -121,30 +131,46 @@ async fn ab_servers_match_single_field_cli_and_never_cross_write() {
             assert_eq!(mcp_win_ids, win_ids_cli);
 
             let panes = mcp
-                .tool_ok("list-panes", json!({"socketName": if label == "A" { "ab_alpha" } else { "ab_beta" }}))
+                .tool_ok(
+                    "list-panes",
+                    json!({"socketName": if label == "A" { "ab_alpha" } else { "ab_beta" }}),
+                )
                 .await;
             for pane in panes["panes"].as_array().unwrap() {
                 let pid = pane["id"].as_str().unwrap();
-                let cli_win = env.cli_at_ok(socket, &["display-message", "-p", "-t", pid, "#{window_id}"]);
+                let cli_win = env.cli_at_ok(
+                    socket,
+                    &["display-message", "-p", "-t", pid, "#{window_id}"],
+                );
                 assert_eq!(pane["window_id"].as_str().unwrap(), cli_win);
             }
         }
     }
 
     let find_exact = mcp
-        .tool_ok("find-session", json!({"socketName": "ab_alpha", "name": "claude 4ec7b86cbf"}))
+        .tool_ok(
+            "find-session",
+            json!({"socketName": "ab_alpha", "name": "claude 4ec7b86cbf"}),
+        )
         .await;
     assert_eq!(find_exact["found"], true);
     assert_eq!(find_exact["session"]["name"], "claude 4ec7b86cbf");
     assert_eq!(find_exact["session"]["id"], a_ids[3]);
 
     let find_missing = mcp
-        .tool_ok("find-session", json!({"socketName": "ab_alpha", "name": "claude"}))
+        .tool_ok(
+            "find-session",
+            json!({"socketName": "ab_alpha", "name": "claude"}),
+        )
         .await;
     assert_eq!(find_missing["found"], false);
 
     // Baseline A has 8 sessions; writing to A must leave B's count unchanged.
-    mcp.tool_ok("create-session", json!({"socketName": "ab_alpha", "name": "only-A"})).await;
+    mcp.tool_ok(
+        "create-session",
+        json!({"socketName": "ab_alpha", "name": "only-A"}),
+    )
+    .await;
     let b_sessions = mcp
         .tool_ok("list-sessions", json!({"socketName": "ab_beta"}))
         .await;

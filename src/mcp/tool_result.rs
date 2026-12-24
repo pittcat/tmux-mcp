@@ -37,6 +37,21 @@ impl CallToolResult {
         meta.insert("expected".to_string(), json!(error_expected(err)));
         if let Some(suggestion) = error_suggestion(err) {
             meta.insert("suggestion".to_string(), json!(suggestion));
+        } else if let TmuxMcpError::TmuxFormatError { suggestion, .. } = err {
+            meta.insert("suggestion".to_string(), json!(suggestion));
+        }
+        if let TmuxMcpError::TmuxFormatError {
+            operation,
+            line,
+            expected_fields,
+            actual_fields,
+            ..
+        } = err
+        {
+            meta.insert("operation".to_string(), json!(operation));
+            meta.insert("line".to_string(), json!(line));
+            meta.insert("expectedFields".to_string(), json!(expected_fields));
+            meta.insert("actualFields".to_string(), json!(actual_fields));
         }
         Self {
             content: vec![json!({"type": "text", "text": err.to_string()})],
@@ -60,13 +75,16 @@ pub fn error_type(err: &TmuxMcpError) -> &'static str {
         TmuxMcpError::CommandExecutionError(_) => "command_execution_error",
         TmuxMcpError::InternalError(_) => "internal_error",
         TmuxMcpError::SerializationError(_) => "serialization_error",
+        TmuxMcpError::TmuxFormatError { .. } => "tmux_format_error",
+        TmuxMcpError::SnapshotUnstable(_) => "snapshot_unstable",
     }
 }
 
 pub fn error_expected(err: &TmuxMcpError) -> bool {
     matches!(
         err,
-        TmuxMcpError::SessionNotFound(_)
+        TmuxMcpError::SnapshotUnstable(_)
+            | TmuxMcpError::SessionNotFound(_)
             | TmuxMcpError::WindowNotFound(_)
             | TmuxMcpError::PaneNotFound(_)
             | TmuxMcpError::CommandNotFound(_)
@@ -75,15 +93,20 @@ pub fn error_expected(err: &TmuxMcpError) -> bool {
     )
 }
 
-pub fn error_suggestion(err: &TmuxMcpError) -> Option<&'static str> {
+pub fn error_suggestion(err: &TmuxMcpError) -> Option<String> {
     match err {
         TmuxMcpError::SessionNotFound(_) => {
-            Some("Call list-sessions to discover valid session IDs.")
+            Some("Call list-sessions to discover valid session IDs.".to_string())
         }
-        TmuxMcpError::WindowNotFound(_) => Some("Call list-windows with a valid sessionId."),
-        TmuxMcpError::PaneNotFound(_) => Some("Call list-panes with a valid windowId."),
+        TmuxMcpError::WindowNotFound(_) => {
+            Some("Call list-windows with a valid sessionId.".to_string())
+        }
+        TmuxMcpError::PaneNotFound(_) => Some("Call list-panes with a valid windowId.".to_string()),
         TmuxMcpError::CommandNotFound(_) => {
-            Some("Call execute-command or run-command to start a command.")
+            Some("Call execute-command or run-command to start a command.".to_string())
+        }
+        TmuxMcpError::SnapshotUnstable(_) => {
+            Some("Retry snapshot-pane after pane output and resizing settle.".to_string())
         }
         _ => None,
     }

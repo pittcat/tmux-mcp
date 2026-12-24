@@ -194,19 +194,80 @@ pub fn audit(dir: &Path) -> Vec<Vec<String>> {
     fs::read_to_string(dir.join("tmux.log"))
         .expect("tmux audit")
         .lines()
-        .map(|line| serde_json::from_str(line).expect("argv record"))
+        .map(|line| {
+            let mut record: Vec<String> = serde_json::from_str(line).expect("argv record");
+            if record.first().map(String::as_str) == Some("-u") {
+                record.remove(0);
+            }
+            record
+        })
         .collect()
 }
 pub const SESSIONS: &str =
     "#{session_id}␞#{?session_attached,1,0}␞#{session_windows}␞#{session_name}";
 pub const WINDOWS: &str = "#{window_id}␞#{?window_active,1,0}␞#{window_name}";
 pub const PANES: &str = "#{pane_id}␞#{?pane_active,1,0}␞#{pane_title}";
+fn format_matches(fmt: &str, vars: &[&str]) -> bool {
+    let mut rest = fmt;
+    let mut expected_sep: Option<&str> = None;
+    for (idx, var) in vars.iter().enumerate() {
+        let Some(after) = rest.strip_prefix(var) else {
+            return false;
+        };
+        if idx + 1 == vars.len() {
+            return after.is_empty();
+        }
+        let Some(next_pos) = after.find('#') else {
+            return false;
+        };
+        let sep = &after[..next_pos];
+        if sep.is_empty() || sep.contains('\n') || sep.contains('\r') {
+            return false;
+        }
+        if let Some(prev) = expected_sep {
+            if prev != sep {
+                return false;
+            }
+        } else {
+            expected_sep = Some(sep);
+        }
+        rest = &after[next_pos..];
+    }
+    false
+}
+
 pub fn allowed(argv: &[String]) -> bool {
+    let argv = if argv.first().map(String::as_str) == Some("-u") {
+        &argv[1..]
+    } else {
+        argv
+    };
     match argv {
-        [cmd, flag, fmt] => cmd == "list-sessions" && flag == "-F" && fmt == SESSIONS,
+        [cmd, flag, fmt] => {
+            cmd == "list-sessions"
+                && flag == "-F"
+                && format_matches(
+                    fmt,
+                    &[
+                        "#{session_id}",
+                        "#{?session_attached,1,0}",
+                        "#{session_windows}",
+                        "#{session_name}",
+                    ],
+                )
+        }
         [cmd, target, id, flag, fmt] if target == "-t" && flag == "-F" => match cmd.as_str() {
-            "list-windows" => valid_id('$', id) && fmt == WINDOWS,
-            "list-panes" => valid_id('@', id) && fmt == PANES,
+            "list-windows" => {
+                valid_id('$', id)
+                    && format_matches(
+                        fmt,
+                        &["#{window_id}", "#{?window_active,1,0}", "#{window_name}"],
+                    )
+            }
+            "list-panes" => {
+                valid_id('@', id)
+                    && format_matches(fmt, &["#{pane_id}", "#{?pane_active,1,0}", "#{pane_title}"])
+            }
             _ => false,
         },
         _ => false,

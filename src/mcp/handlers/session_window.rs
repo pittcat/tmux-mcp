@@ -9,54 +9,48 @@ use crate::mcp::handlers::{
     TargetArgs, ToolRuntime,
 };
 use crate::mcp::tool_result::CallToolResult;
-use crate::tmux::client::{TmuxRunError, TmuxSocket, TmuxTarget};
+use crate::tmux::client::{strip_one_eol, TmuxRunError, TmuxSocket, TmuxTarget};
 use crate::tmux::models::ServerInfo;
-use crate::tmux::parser::FIELD_SEP;
 use crate::tmux::safety::guard_kill_server;
 use crate::tmux::service;
 
-const SERVER_INFO_FORMAT: &str = "#{socket_path}␞#{pid}␞#{start_time}␞#{version}";
-
-fn parse_server_info_output(output: &str) -> Option<ServerInfo> {
-    let lines: Vec<&str> = output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let first = lines.first()?;
-    let parts: Vec<&str> = first.split(FIELD_SEP).collect();
-    let get = |idx: usize| parts.get(idx).copied().unwrap_or("").trim();
-    Some(ServerInfo {
-        socket_path: get(0).to_string(),
-        server_pid: get(1).parse().unwrap_or(0),
-        start_time: get(2).parse().unwrap_or(0),
-        version: get(3).to_string(),
-        session_count: lines.len(),
-    })
-}
-
-async fn server_info_for(
+pub(crate) async fn server_info_for(
     runtime: &ToolRuntime,
     target: &TmuxTarget,
     timeout_secs: Option<u64>,
 ) -> Result<ServerInfo> {
-    let args = ["list-sessions", "-F", SERVER_INFO_FORMAT];
-    let (output, timeout_hit) = match timeout_secs {
-        Some(secs) => match runtime
-            .client
-            .run_bounded(target, &args, Duration::from_secs(secs))
+    let budget = timeout_secs.map(Duration::from_secs);
+    let identity = match budget {
+        Some(limit) => service::read_server_identity_bounded(&runtime.client, target, limit)
             .await
-        {
-            Ok(out) => (out, false),
-            Err(TmuxRunError::Timeout) => (String::new(), true),
-            Err(TmuxRunError::Tmux(err)) => return Err(err),
-        },
-        None => (runtime.client.run(target, &args).await?, false),
+            .map_err(|err| match err {
+                TmuxRunError::Timeout => TmuxMcpError::TmuxTimeout(timeout_secs.unwrap_or(2)),
+                TmuxRunError::Tmux(err) => err,
+            })?,
+        None => service::read_server_identity(&runtime.client, target).await?,
     };
-    if timeout_hit {
-        return Err(TmuxMcpError::TmuxTimeout(timeout_secs.unwrap_or(10)));
-    }
-    parse_server_info_output(&output).ok_or_else(|| {
-        TmuxMcpError::TmuxError("Failed to read tmux server information".to_string())
+    let session_count = match budget {
+        Some(limit) => {
+            let sep = crate::tmux::parser::new_boundary();
+            let format = crate::tmux::parser::sessions_format(&sep);
+            let out = runtime
+                .client
+                .run_bounded(target, &["list-sessions", "-F", &format], limit)
+                .await
+                .map_err(|err| match err {
+                    TmuxRunError::Timeout => TmuxMcpError::TmuxTimeout(timeout_secs.unwrap_or(2)),
+                    TmuxRunError::Tmux(err) => err,
+                })?;
+            crate::tmux::parser::parse_sessions(&out, &sep)?.len()
+        }
+        None => service::list_sessions(&runtime.client, target).await?.len(),
+    };
+    Ok(ServerInfo {
+        socket_path: identity.0,
+        server_pid: identity.1,
+        start_time: identity.2,
+        version: identity.3,
+        session_count,
     })
 }
 
@@ -316,7 +310,8 @@ pub async fn handle_kill_server(
         .client
         .run(&target, &["display-message", "-p", "#{socket_path}"])
         .await
-        .ok();
+        .ok()
+        .map(strip_one_eol);
     guard_kill_server(&runtime.client, &target, &runtime.caller).await?;
     service::kill_server(&runtime.client, &target).await?;
     ok_value(json!({"killed": true, "socket_path": socket_path}))

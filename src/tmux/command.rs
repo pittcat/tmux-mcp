@@ -157,7 +157,7 @@ pub async fn run_command_sync(
     }
 
     let rows = capture_visible(client, target, pane_id).await?;
-    let filtered: Vec<String> = rows
+    let mut filtered: Vec<String> = rows
         .into_iter()
         .filter(|line| {
             !line.contains("__tmux_mcp_s")
@@ -165,6 +165,9 @@ pub async fn run_command_sync(
                 && !line.contains("tmux_mcp_r_")
         })
         .collect();
+    while filtered.last().is_some_and(|line| line.trim().is_empty()) {
+        filtered.pop();
+    }
     let limited = limit_lines(filtered, Some(max_lines), None);
     Ok(RunCommandResult {
         pane_id: pane_id.to_string(),

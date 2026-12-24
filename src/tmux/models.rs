@@ -110,6 +110,7 @@ pub struct PaneInfo {
 pub struct PaneSnapshot {
     #[serde(flatten)]
     pub info: PaneInfo,
+    pub pane_id: String,
     pub content: String,
     pub content_truncated: bool,
     pub content_truncated_lines: usize,

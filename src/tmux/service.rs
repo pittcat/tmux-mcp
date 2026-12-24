@@ -28,10 +28,37 @@ fn args_refs(args: &[String]) -> Vec<&str> {
 }
 
 pub async fn list_sessions(client: &TmuxClient, target: &TmuxTarget) -> Result<Vec<TmuxSession>> {
+    let sep = parser::new_boundary();
+    let format = parser::sessions_format(&sep);
     let output = client
-        .run(target, &["list-sessions", "-F", parser::SESSIONS_FORMAT])
+        .run(target, &["list-sessions", "-F", &format])
         .await?;
-    Ok(parser::parse_sessions(&output))
+    parser::parse_sessions(&output, &sep)
+}
+
+pub async fn read_server_identity(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+) -> Result<(String, u32, u64, String)> {
+    let sep = parser::new_boundary();
+    let format = parser::build_format(&sep, &parser::SERVER_VARS);
+    let output = client
+        .run(target, &["display-message", "-p", &format])
+        .await?;
+    parser::parse_server_identity(&output, &sep)
+}
+
+pub async fn read_server_identity_bounded(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    budget: std::time::Duration,
+) -> std::result::Result<(String, u32, u64, String), crate::tmux::client::TmuxRunError> {
+    let sep = parser::new_boundary();
+    let format = parser::build_format(&sep, &parser::SERVER_VARS);
+    let output = client
+        .run_bounded(target, &["display-message", "-p", &format], budget)
+        .await?;
+    parser::parse_server_identity(&output, &sep).map_err(crate::tmux::client::TmuxRunError::Tmux)
 }
 
 pub async fn find_session_by_name(
@@ -50,28 +77,20 @@ pub async fn list_windows(
 ) -> Result<Vec<TmuxWindow>> {
     match session_id {
         Some(session_id) => {
+            let sep = parser::new_boundary();
+            let format = parser::windows_format(&sep);
             let output = client
-                .run(
-                    target,
-                    &[
-                        "list-windows",
-                        "-t",
-                        session_id,
-                        "-F",
-                        parser::WINDOWS_FORMAT,
-                    ],
-                )
+                .run(target, &["list-windows", "-t", session_id, "-F", &format])
                 .await?;
-            Ok(parser::parse_windows(&output, session_id))
+            parser::parse_windows(&output, session_id, &sep)
         }
         None => {
+            let sep = parser::new_boundary();
+            let format = parser::global_windows_format(&sep);
             let output = client
-                .run(
-                    target,
-                    &["list-windows", "-a", "-F", parser::GLOBAL_WINDOWS_FORMAT],
-                )
+                .run(target, &["list-windows", "-a", "-F", &format])
                 .await?;
-            Ok(parser::parse_windows_all(&output))
+            parser::parse_windows_all(&output, &sep)
         }
     }
 }
@@ -83,22 +102,20 @@ pub async fn list_panes(
 ) -> Result<Vec<TmuxPane>> {
     match window_id {
         Some(window_id) => {
+            let sep = parser::new_boundary();
+            let format = parser::panes_format(&sep);
             let output = client
-                .run(
-                    target,
-                    &["list-panes", "-t", window_id, "-F", parser::PANES_FORMAT],
-                )
+                .run(target, &["list-panes", "-t", window_id, "-F", &format])
                 .await?;
-            Ok(parser::parse_panes(&output, window_id))
+            parser::parse_panes(&output, window_id, &sep)
         }
         None => {
+            let sep = parser::new_boundary();
+            let format = parser::global_panes_format(&sep);
             let output = client
-                .run(
-                    target,
-                    &["list-panes", "-a", "-F", parser::GLOBAL_PANES_FORMAT],
-                )
+                .run(target, &["list-panes", "-a", "-F", &format])
                 .await?;
-            Ok(parser::parse_panes_all(&output))
+            parser::parse_panes_all(&output, &sep)
         }
     }
 }
@@ -112,12 +129,13 @@ pub async fn capture_pane_content(
 ) -> Result<String> {
     let lines = lines.unwrap_or(200);
     let start = format!("-{lines}");
-    let mut args = vec!["capture-pane", "-p"];
+    let mut args = vec!["capture-pane", "-p", "-N"];
     if include_colors {
         args.push("-e");
     }
     args.extend(["-t", pane_id, "-S", &start, "-E", "-"]);
-    client.run(target, &args).await
+    let raw = client.run(target, &args).await?;
+    Ok(crate::tmux::pane_state::parse_capture_output(&raw).join("\n"))
 }
 
 pub async fn create_session(
@@ -243,12 +261,14 @@ pub async fn split_pane(
     } else {
         "-v"
     };
+    let sep = parser::new_boundary();
+    let format = parser::build_format(&sep, &parser::GLOBAL_PANE_VARS);
     let mut args: Vec<String> = vec![
         "split-window".to_string(),
         dir_flag.to_string(),
         "-P".to_string(),
         "-F".to_string(),
-        parser::SPLIT_PANE_FORMAT.to_string(),
+        format,
         "-t".to_string(),
         target_pane_id.to_string(),
     ];
@@ -260,7 +280,7 @@ pub async fn split_pane(
     args.extend(env_args(environment));
 
     let output = client.run(target, &args_refs(&args)).await?;
-    parser::parse_pane(&output)
+    parser::parse_pane(&output, &sep)
 }
 
 pub async fn select_window(

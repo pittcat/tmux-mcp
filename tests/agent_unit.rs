@@ -17,12 +17,15 @@ fn argv_builder_is_literal_and_socket_aware() {
     let args = ["new-session", "-d", "-s", "a'; touch x"];
     assert_eq!(
         build_argv(&target, &args),
-        vec!["new-session", "-d", "-s", "a'; touch x"]
+        vec!["-u", "new-session", "-d", "-s", "a'; touch x"]
     );
     let named = TmuxTarget {
         socket: Some(TmuxSocket::Name("s".to_string())),
     };
-    assert_eq!(build_argv(&named, &["list-sessions"])[..2], ["-L", "s"]);
+    assert_eq!(
+        build_argv(&named, &["list-sessions"])[..3],
+        ["-L", "s", "-u"]
+    );
     let path = TmuxTarget {
         socket: Some(TmuxSocket::Path("/tmp/s".to_string())),
     };

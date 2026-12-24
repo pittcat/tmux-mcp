@@ -82,7 +82,8 @@ pub async fn handle_show_option(runtime: &ToolRuntime, args: &Value) -> Result<C
     ];
     argv.extend(scope_flags(&scope, id.as_deref()));
     argv.push(name.clone());
-    let value = runtime.client.run(&target, &refs(&argv)).await?;
+    let value =
+        crate::tmux::client::strip_one_eol(runtime.client.run(&target, &refs(&argv)).await?);
     let set = !value.is_empty();
     ok_value(json!({
         "option": name,
@@ -261,7 +262,8 @@ pub async fn handle_show_buffer(runtime: &ToolRuntime, args: &Value) -> Result<C
     let data = runtime
         .client
         .run(&target, &["show-buffer", "-b", &buffer_name])
-        .await?;
+        .await
+        .map(crate::tmux::client::strip_one_eol)?;
     ok_value(json!({
         "buffer": buffer_name,
         "data": data,
@@ -390,7 +392,8 @@ pub async fn handle_show_hook(runtime: &ToolRuntime, args: &Value) -> Result<Cal
         }
     }
     argv.push(name.clone());
-    let value = runtime.client.run(&target, &refs(&argv)).await?;
+    let value =
+        crate::tmux::client::strip_one_eol(runtime.client.run(&target, &refs(&argv)).await?);
     let set = !value.is_empty();
     ok_value(json!({
         "name": name,

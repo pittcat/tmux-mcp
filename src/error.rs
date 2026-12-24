@@ -37,6 +37,21 @@ pub enum TmuxMcpError {
 
     #[error("serialization error: {0}")]
     SerializationError(String),
+
+    #[error(
+        "tmux format error in {operation} at line {line:?} (expected {expected_fields} fields, got {actual_fields}): {reason}"
+    )]
+    TmuxFormatError {
+        operation: String,
+        line: Option<usize>,
+        expected_fields: usize,
+        actual_fields: usize,
+        reason: String,
+        suggestion: String,
+    },
+
+    #[error("pane snapshot is unstable: {0}")]
+    SnapshotUnstable(String),
 }
 
 impl IntoResponse for TmuxMcpError {
@@ -50,6 +65,7 @@ impl IntoResponse for TmuxMcpError {
             TmuxMcpError::InvalidParameter(_) | TmuxMcpError::TmuxTimeout(_) => {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
+            TmuxMcpError::TmuxFormatError { .. } => (StatusCode::BAD_GATEWAY, self.to_string()),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error".to_string(),

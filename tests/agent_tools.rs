@@ -46,8 +46,16 @@ impl AgentEnv {
         path
     }
 
+    fn default_socket(&self) -> PathBuf {
+        self.tmux_tmpdir.join("isolated-default.sock")
+    }
+
     fn tmux_cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(Self::real_tmux());
+        let has_socket_arg = args.iter().any(|a| *a == "-L" || *a == "-S");
+        if !has_socket_arg {
+            cmd.arg("-S").arg(self.default_socket());
+        }
         cmd.args(args)
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -95,7 +103,7 @@ impl AgentEnv {
         cmd.env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("TMUX_MCP_SOCKET")
-            .env_remove("TMUX_MCP_SOCKET_PATH")
+            .env("TMUX_MCP_SOCKET_PATH", self.default_socket())
             .env_remove("TMUX_MCP_TOOLS")
             .env_remove("TMUX_MCP_EXCLUDE_TOOLS")
             .env_remove("TMUX_MCP_TOOLSETS")
@@ -108,6 +116,9 @@ impl AgentEnv {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if extra_env.iter().any(|(key, _)| *key == "TMUX_MCP_SOCKET") {
+            cmd.env_remove("TMUX_MCP_SOCKET_PATH");
+        }
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
