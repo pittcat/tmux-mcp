@@ -70,13 +70,20 @@ impl ToolSpec {
 fn socket_prop() -> Value {
     json!({
         "type": "string",
-        "description": "Optional tmux socket name (-L); overrides server default"
+        "description": "Optional tmux socket name (-L, name only, no paths); mutually exclusive with socketPath"
+    })
+}
+
+fn socket_path_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional absolute tmux socket path (-S); mutually exclusive with socketName"
     })
 }
 
 fn target_props() -> Value {
     json!({
-        "socketName": socket_prop(),
+        "socketName": socket_prop(), "socketPath": socket_path_prop(),
         "paneId": {"type": "string", "description": "Pane ID (e.g. '%1')"},
         "windowId": {"type": "string", "description": "Window ID (e.g. '@0')"},
         "sessionId": {"type": "string", "description": "Session ID (e.g. '$0')"},
@@ -99,6 +106,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         "type": "object",
         "properties": properties,
         "required": required,
+        "allOf": [{"not": {"required": ["socketName", "socketPath"]}}],
     })
 }
 
@@ -165,7 +173,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "List sessions",
             "List all active tmux sessions",
             Toolset::Inspect,
-            schema(json!({"socketName": socket_prop()}), &[]),
+            schema(json!({"socketName": socket_prop(), "socketPath": socket_path_prop()}), &[]),
             output_with(&["sessions"]),
             INSPECT,
         ),
@@ -177,7 +185,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             schema(
                 json!({
                     "name": {"type": "string", "description": "Name of the tmux session to find"},
-                    "socketName": socket_prop()
+                    "socketName": socket_prop(), "socketPath": socket_path_prop()
                 }),
                 &["name"],
             ),
@@ -193,7 +201,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 json!({
                     "sessionId": {"type": "string"},
                     "sessionName": {"type": "string"},
-                    "socketName": socket_prop()
+                    "socketName": socket_prop(), "socketPath": socket_path_prop()
                 }),
                 &[],
             ),
@@ -208,7 +216,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             schema(
                 json!({
                     "windowId": {"type": "string"},
-                    "socketName": socket_prop()
+                    "socketName": socket_prop(), "socketPath": socket_path_prop()
                 }),
                 &[],
             ),
@@ -426,7 +434,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "Get server info",
             "Get identity and version information for the target tmux server",
             Toolset::Inspect,
-            schema(json!({"socketName": socket_prop()}), &[]),
+            schema(json!({"socketName": socket_prop(), "socketPath": socket_path_prop()}), &[]),
             output_with(&["socket_path", "server_pid", "start_time", "version", "session_count"]),
             INSPECT,
         ),
@@ -616,7 +624,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "Kill server",
             "Kill the target tmux server and all its sessions",
             Toolset::Teardown,
-            schema(json!({"socketName": socket_prop()}), &[]),
+            schema(json!({"socketName": socket_prop(), "socketPath": socket_path_prop()}), &[]),
             output_generic(),
             TEARDOWN,
         ),
@@ -709,7 +717,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "Show buffer",
             "Return the contents of a named tmux paste buffer",
             Toolset::Inspect,
-            schema(json!({"bufferName": {"type": "string"}, "socketName": socket_prop()}), &["bufferName"]),
+            schema(json!({"bufferName": {"type": "string"}, "socketName": socket_prop(), "socketPath": socket_path_prop()}), &["bufferName"]),
             output_generic(),
             INSPECT,
         ),
@@ -718,7 +726,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "Delete buffer",
             "Delete a named tmux paste buffer",
             Toolset::Teardown,
-            schema(json!({"bufferName": {"type": "string"}, "socketName": socket_prop()}), &["bufferName"]),
+            schema(json!({"bufferName": {"type": "string"}, "socketName": socket_prop(), "socketPath": socket_path_prop()}), &["bufferName"]),
             output_generic(),
             TEARDOWN,
         ),

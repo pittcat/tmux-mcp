@@ -27,6 +27,14 @@ fn args_refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
+fn dedup_by_id<T: Clone>(items: Vec<T>, key: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(key(item).to_string()))
+        .collect()
+}
+
 pub async fn list_sessions(client: &TmuxClient, target: &TmuxTarget) -> Result<Vec<TmuxSession>> {
     let sep = parser::new_boundary();
     let format = parser::sessions_format(&sep);
@@ -46,19 +54,6 @@ pub async fn read_server_identity(
         .run(target, &["display-message", "-p", &format])
         .await?;
     parser::parse_server_identity(&output, &sep)
-}
-
-pub async fn read_server_identity_bounded(
-    client: &TmuxClient,
-    target: &TmuxTarget,
-    budget: std::time::Duration,
-) -> std::result::Result<(String, u32, u64, String), crate::tmux::client::TmuxRunError> {
-    let sep = parser::new_boundary();
-    let format = parser::build_format(&sep, &parser::SERVER_VARS);
-    let output = client
-        .run_bounded(target, &["display-message", "-p", &format], budget)
-        .await?;
-    parser::parse_server_identity(&output, &sep).map_err(crate::tmux::client::TmuxRunError::Tmux)
 }
 
 pub async fn find_session_by_name(
@@ -90,7 +85,8 @@ pub async fn list_windows(
             let output = client
                 .run(target, &["list-windows", "-a", "-F", &format])
                 .await?;
-            parser::parse_windows_all(&output, &sep)
+            let windows = parser::parse_windows_all(&output, &sep)?;
+            Ok(dedup_by_id(windows, |w| w.id.as_str()))
         }
     }
 }
@@ -115,7 +111,8 @@ pub async fn list_panes(
             let output = client
                 .run(target, &["list-panes", "-a", "-F", &format])
                 .await?;
-            parser::parse_panes_all(&output, &sep)
+            let panes = parser::parse_panes_all(&output, &sep)?;
+            Ok(dedup_by_id(panes, |p| p.id.as_str()))
         }
     }
 }
@@ -145,19 +142,33 @@ pub async fn create_session(
     start_directory: Option<&str>,
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<TmuxSession> {
+    let sep = parser::new_boundary();
+    let format = parser::sessions_format(&sep);
     let escaped_name = escape_tmux_format(name);
     let mut args: Vec<String> = vec![
         "new-session".to_string(),
         "-d".to_string(),
+        "-P".to_string(),
+        "-F".to_string(),
+        format,
         "-s".to_string(),
         escaped_name,
     ];
     push_opt(&mut args, "-c", start_directory);
     args.extend(env_args(environment));
-    client.run(target, &args_refs(&args)).await?;
-    find_session_by_name(client, target, name)
-        .await?
-        .ok_or_else(|| TmuxMcpError::TmuxError("Failed to create session".to_string()))
+    let output = client.run(target, &args_refs(&args)).await?;
+    let mut sessions = parser::parse_sessions(&output, &sep).map_err(|err| {
+        TmuxMcpError::WriteOutcomeUnknown(format!(
+            "create-session succeeded but confirmation failed: {err}"
+        ))
+    })?;
+    if sessions.len() != 1 || sessions[0].name != name {
+        return Err(TmuxMcpError::WriteOutcomeUnknown(format!(
+            "create-session returned {} confirmation rows or unexpected name",
+            sessions.len()
+        )));
+    }
+    Ok(sessions.remove(0))
 }
 
 pub async fn create_window(
@@ -168,22 +179,33 @@ pub async fn create_window(
     start_directory: Option<&str>,
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<TmuxWindow> {
+    let sep = parser::new_boundary();
+    let format = parser::global_windows_format(&sep);
     let escaped_name = escape_tmux_format(name);
     let mut args: Vec<String> = vec![
         "new-window".to_string(),
         "-t".to_string(),
         session_id.to_string(),
+        "-P".to_string(),
+        "-F".to_string(),
+        format,
         "-n".to_string(),
         escaped_name,
     ];
     push_opt(&mut args, "-c", start_directory);
     args.extend(env_args(environment));
-    client.run(target, &args_refs(&args)).await?;
-    let windows = list_windows(client, target, Some(session_id)).await?;
-    windows
-        .into_iter()
-        .find(|w| w.name == name)
-        .ok_or_else(|| TmuxMcpError::TmuxError("Failed to create window".to_string()))
+    let output = client.run(target, &args_refs(&args)).await?;
+    let mut windows = parser::parse_windows_all(&output, &sep).map_err(|err| {
+        TmuxMcpError::WriteOutcomeUnknown(format!(
+            "create-window succeeded but confirmation failed: {err}"
+        ))
+    })?;
+    if windows.len() != 1 || windows[0].name != name || windows[0].session_id != session_id {
+        return Err(TmuxMcpError::WriteOutcomeUnknown(
+            "create-window confirmation did not match one new window in target session".to_string(),
+        ));
+    }
+    Ok(windows.remove(0))
 }
 
 pub async fn rename_session(
@@ -280,7 +302,11 @@ pub async fn split_pane(
     args.extend(env_args(environment));
 
     let output = client.run(target, &args_refs(&args)).await?;
-    parser::parse_pane(&output, &sep)
+    parser::parse_pane(&output, &sep).map_err(|err| {
+        TmuxMcpError::WriteOutcomeUnknown(format!(
+            "split-pane succeeded but pane confirmation failed: {err}"
+        ))
+    })
 }
 
 pub async fn select_window(

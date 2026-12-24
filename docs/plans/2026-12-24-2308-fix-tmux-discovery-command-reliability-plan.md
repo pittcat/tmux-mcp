@@ -102,3 +102,11 @@ R4. 保留默认工具权限。使用者能区分工具关闭、目标不存在�
 - `read_pane_snapshot` 前后复核 server 身份（socket/pid/start_time/version）与 pane ID/PID/窗口/session/尺寸/存活状态，不一致重试 3 次后返回 `snapshot_unstable`；保留 `id` 并增加相等断言约束的 `pane_id` 别名。server identity 改用 `display-message -p`（支持零会话 server），`session_count` 由严格 `list-sessions` 独立得出。资源枚举改为整次读取并传播格式错误，仅服务器未运行（`TmuxNotAvailable`）保留基础资源项。
 - 顺带修复 U0 发现的 `tests/agent_tools.rs` 依赖裸 `TMUX_TMPDIR` 未显式指定 socket 的问题（改为显式 `-S` 与 `TMUX_MCP_SOCKET_PATH`），以及 `wait-for-text` 入口基线读取占用等待预算和循环末尾超 deadline 误报错误的问题。`location_*` 审计夹具改为兼容 `-u` 与动态分隔符。
 - 验证：两个 U1 `#[ignore]` 失败样本已解除并转绿；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo test --workspace` 全绿。
+
+### U2
+
+- 所有手写工具 schema 与共享 `target_props` 增加 `socketPath`，并加 `allOf.not.required([socketName,socketPath])` 互斥；`TargetArgs` 同步校验互斥、ID 语法（`$N/@N/%N`）以及 `socketName` 非路径。`Config::resolve_target_checked` 顺序：请求 `socketPath`/`socketName` > 配置 `socket_path` > 配置 `socket_name` > 有效继承 `TMUX` socket > 默认目录；显式/继承目标失效报错不回退。
+- `socketPath` 要求绝对路径且位于当前用户 socket 目录（规范化比较兼容 `/tmp` 与 `/private/tmp`）或等于显式 `TMUX_MCP_SOCKET_PATH`（继承 `TMUX` 路径亦允许）。`list-servers` 限定当前用户目录及配置/继承目标，校验 socket 文件类型与属主 UID，并发上限 8、单候选 1.8s、总预算 8s，返回 `socketPath` 与可直接复用的 `target.socketPath`，按规范路径和 `(pid,start_time)` 去重；返回 `candidates/failed/failures/incomplete/all_failed` 区分部分失败、全部失败和零候选。server 身份改用 `display-message -p` 与 `list-sessions` 计数解耦，支持零会话存活 server。
+- 统一 `resolve_session/resolve_window/resolve_pane`：显式 ID 校验语法并在目标 socket 上核实存在/归属；多约束冲突返回 `target_conflict`（HTTP 409），写入前停止；隐式窗口/pane 仅当恰有一个 active 时选中，不再回退首项；保留全局 `list-panes`（无 windowId）契约并对链接/grouped 窗口的重复枚举去重，拒绝 `list-panes` 不支持的 session 范围参数。`create-session`/`create-window` 改用 `-P -F` 直接取新 ID，split 亦复用确认输出；`-P` 解析/读回失败映射 `write_outcome_unknown`（`_meta.writeOutcome="unknown"`, `retrySafe=false`），rename 读回失败同样标记。`TargetConflict`/`WriteOutcomeUnknown` 新增错误类型。
+- `capture-since` 游标升级 v2（`capture-since-v2:`），绑定规范 socket_path、server_pid、start_time、pane_pid；v1 与 server 重启/换实例游标报错并明确提示不带游标重新采集。`CommandExecution` 增加 `server_pid/server_start_time/server_socket`，登记时读取 server 身份，状态读取前核对实例。默认目标与资源/batch 子调用共用 `resolve_target_checked`。
+- 新增隔离验收覆盖 A/B 目标冲突两边零写入、非法/陈旧 `socketPath` 不静默回退、重名窗口返回新 ID、伪造确认输出不自动重建、同 socket 重启后同 `%0` 游标失效。全量 `cargo test --workspace` 与 clippy 通过。

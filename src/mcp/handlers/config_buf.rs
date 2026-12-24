@@ -73,7 +73,7 @@ pub async fn handle_show_option(runtime: &ToolRuntime, args: &Value) -> Result<C
         &["server", "session", "window", "pane"],
     )?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let id = scope_target_id(runtime, &target, &targs, &scope).await?;
     let mut argv = vec![
         "show-options".to_string(),
@@ -104,7 +104,7 @@ pub async fn handle_set_option(runtime: &ToolRuntime, args: &Value) -> Result<Ca
         &["server", "session", "window", "pane"],
     )?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let id = scope_target_id(runtime, &target, &targs, &scope).await?;
     if !unset && value.is_none() {
         return Err(invalid("value", "required unless unset is true"));
@@ -133,7 +133,7 @@ pub async fn handle_show_environment(
 ) -> Result<CallToolResult> {
     let name = arg_opt_nonempty(args, "name")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let mut argv = vec!["show-environment".to_string()];
     let session_id = if targs.has_session_target() {
         let sid = resolve_session(
@@ -177,7 +177,7 @@ pub async fn handle_set_environment(runtime: &ToolRuntime, args: &Value) -> Resu
         return Err(invalid("value", "required unless unset is true"));
     }
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let mut argv = vec!["set-environment".to_string()];
     let session_id = if targs.has_session_target() {
         let sid = resolve_session(
@@ -216,7 +216,7 @@ pub async fn handle_load_buffer(runtime: &ToolRuntime, args: &Value) -> Result<C
         None => return Err(invalid("data", "required string")),
     };
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     runtime
         .client
         .run_with_stdin(
@@ -235,7 +235,7 @@ pub async fn handle_paste_buffer(runtime: &ToolRuntime, args: &Value) -> Result<
     let buffer_name = arg_required_str(args, "bufferName")?;
     let bracketed = arg_bool(args, "bracketed", false)?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let mut argv = vec![
         "paste-buffer".to_string(),
@@ -258,7 +258,7 @@ pub async fn handle_paste_buffer(runtime: &ToolRuntime, args: &Value) -> Result<
 pub async fn handle_show_buffer(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let buffer_name = arg_required_str(args, "bufferName")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let data = runtime
         .client
         .run(&target, &["show-buffer", "-b", &buffer_name])
@@ -273,7 +273,7 @@ pub async fn handle_show_buffer(runtime: &ToolRuntime, args: &Value) -> Result<C
 pub async fn handle_delete_buffer(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let buffer_name = arg_required_str(args, "bufferName")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     runtime
         .client
         .run(&target, &["delete-buffer", "-b", &buffer_name])
@@ -293,7 +293,7 @@ pub async fn handle_show_hooks(runtime: &ToolRuntime, args: &Value) -> Result<Ca
     )?;
     let hook = arg_opt_nonempty(args, "hook")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let mut argv = vec!["show-hooks".to_string()];
     match scope.as_str() {
         "global" => argv.push("-g".to_string()),
@@ -352,7 +352,7 @@ pub async fn handle_show_hook(runtime: &ToolRuntime, args: &Value) -> Result<Cal
         &["global", "session", "window", "pane"],
     )?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let mut argv = vec![
         "show-options".to_string(),
         "-q".to_string(),

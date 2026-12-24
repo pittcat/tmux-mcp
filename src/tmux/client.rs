@@ -69,6 +69,130 @@ pub fn escape_tmux_format(value: &str) -> String {
     value.replace('#', "##")
 }
 
+pub fn current_uid() -> u32 {
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    })
+}
+
+pub fn socket_tmp_root() -> std::path::PathBuf {
+    std::env::var("TMUX_TMPDIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+}
+
+pub fn default_socket_dir() -> std::path::PathBuf {
+    socket_tmp_root().join(format!("tmux-{}", current_uid()))
+}
+
+pub fn canonical_or_raw(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    std::fs::canonicalize(path)
+        .or_else(|_| {
+            let parent = path
+                .parent()
+                .ok_or_else(|| std::io::Error::from_raw_os_error(2))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| std::io::Error::from_raw_os_error(22))?;
+            Ok::<_, std::io::Error>(std::fs::canonicalize(parent)?.join(name))
+        })
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn inherited_tmux_socket() -> Option<String> {
+    std::env::var("TMUX")
+        .ok()
+        .and_then(|v| v.split(',').next().map(str::trim).map(str::to_string))
+        .filter(|v| !v.is_empty())
+}
+
+pub fn is_socket_path_file(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn validate_socket_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("socketName must be 1-128 characters".to_string());
+    }
+    if name.contains('/') {
+        return Err(
+            "socketName must be a socket name, not a path; pass absolute paths via socketPath"
+                .to_string(),
+        );
+    }
+    if name.starts_with('-') || name.chars().any(|c| c.is_control()) {
+        return Err("socketName must not start with '-' or contain control characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_socket_path(
+    path: &str,
+    config_socket_path: Option<&str>,
+) -> std::result::Result<(), String> {
+    if !std::path::Path::new(path).is_absolute() {
+        return Err("socketPath must be an absolute path".to_string());
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err("socketPath must not contain control characters".to_string());
+    }
+    if let Some(cfg) = config_socket_path.filter(|v| !v.trim().is_empty()) {
+        if canonical_or_raw(cfg) == canonical_or_raw(path) {
+            return Ok(());
+        }
+    }
+    let dir = default_socket_dir();
+    let allowed_parent = std::fs::canonicalize(&dir)
+        .unwrap_or_else(|_| std::path::PathBuf::from(canonical_or_raw(&dir.to_string_lossy())));
+    let target_canonical_parent = std::path::Path::new(path)
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(canonical_or_raw(
+                &std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ))
+        });
+    if target_canonical_parent != allowed_parent {
+        let inherited_match = inherited_tmux_socket()
+            .map(|p| canonical_or_raw(&p) == canonical_or_raw(path))
+            .unwrap_or(false);
+        if !inherited_match {
+            return Err(format!(
+                "socketPath is outside the allowed tmux socket directory {}; set TMUX_MCP_SOCKET_PATH explicitly to allow this path",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn strip_one_eol(mut value: String) -> String {
     if value.ends_with('\n') {
         value.pop();

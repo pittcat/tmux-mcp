@@ -45,7 +45,7 @@ fn nullable_limit(args: &Value, key: &str, default: Option<usize>) -> Result<Opt
 pub async fn handle_run_command(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let command_text = arg_required_str(args, "command")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let timeout = arg_f64(args, "timeoutSeconds")?.unwrap_or(30.0);
     let max_lines = match arg_u64(args, "maxLines")? {
@@ -74,7 +74,7 @@ pub async fn handle_run_command(runtime: &ToolRuntime, args: &Value) -> Result<C
 
 pub async fn handle_snapshot_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let max_lines = nullable_limit(args, "maxLines", Some(500))?;
     let snapshot = read_pane_snapshot(&runtime.client, &target, &pane_id, max_lines).await?;
@@ -88,7 +88,7 @@ pub async fn handle_capture_since(runtime: &ToolRuntime, args: &Value) -> Result
         None => None,
     };
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = if let Some(cursor) = &cursor {
         if !targs.has_any_pane_target() {
             cursor.pane_id.clone()
@@ -145,7 +145,7 @@ pub async fn handle_wait_for_text(runtime: &ToolRuntime, args: &Value) -> Result
     let timeout = arg_f64(args, "timeoutSeconds")?.unwrap_or(8.0);
     let interval = arg_f64(args, "intervalSeconds")?.unwrap_or(0.05);
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let result = wait_for_text(
         &runtime.client,
@@ -170,7 +170,7 @@ pub async fn handle_wait_for_channel(
     let channel = arg_required_str(args, "channel")?;
     let timeout = arg_f64(args, "timeoutSeconds")?.unwrap_or(30.0);
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let result = wait_for_channel(
         &runtime.client,
         &target,
@@ -194,7 +194,7 @@ pub async fn handle_send_keys(runtime: &ToolRuntime, args: &Value) -> Result<Cal
         return Err(invalid("keys", "must be non-empty when enter is false"));
     }
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     service::send_keys_raw(
         &runtime.client,
@@ -226,7 +226,7 @@ pub async fn handle_display_message(runtime: &ToolRuntime, args: &Value) -> Resu
         ));
     }
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let value = runtime
         .client
@@ -302,7 +302,7 @@ pub async fn handle_search_panes(runtime: &ToolRuntime, args: &Value) -> Result<
         .map_err(|err| invalid("pattern", &format!("Invalid regex pattern: {err}")))?;
 
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let all_panes = service::list_panes(&runtime.client, &target, None).await?;
     let panes = if targs.has_session_target() {
         let session_id = super::resolve_session(
@@ -370,7 +370,7 @@ pub async fn handle_search_panes(runtime: &ToolRuntime, args: &Value) -> Result<
 
 pub async fn handle_get_pane_info(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let info = read_pane_info(&runtime.client, &target, &pane_id).await?;
     ok_value(json!({"pane": info}))
@@ -378,7 +378,7 @@ pub async fn handle_get_pane_info(runtime: &ToolRuntime, args: &Value) -> Result
 
 pub async fn handle_resize_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let direction = arg_opt_nonempty(args, "direction")?;
     let adjustment = arg_i64(args, "adjustment")?;
@@ -426,7 +426,7 @@ pub async fn handle_resize_pane(runtime: &ToolRuntime, args: &Value) -> Result<C
 
 pub async fn handle_clear_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     service::clear_pane(&runtime.client, &target, &pane_id).await?;
     ok_value(json!({"pane_id": pane_id, "cleared": true}))
@@ -434,7 +434,7 @@ pub async fn handle_clear_pane(runtime: &ToolRuntime, args: &Value) -> Result<Ca
 
 pub async fn handle_respawn_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let kill = arg_bool(args, "kill", false)?;
     let command_text = arg_opt_nonempty(args, "command")?;

@@ -199,14 +199,57 @@ impl Config {
         self.toolsets.contains(&toolset)
     }
 
-    pub fn resolve_target(&self, socket_name: Option<&str>) -> TmuxTarget {
-        let socket = match socket_name {
-            Some(name) => Some(TmuxSocket::Name(name.to_string())),
-            None => match &self.socket_path {
-                Some(path) => Some(TmuxSocket::Path(path.clone())),
-                None => self.socket_name.clone().map(TmuxSocket::Name),
-            },
+    pub fn resolve_target_checked(
+        &self,
+        socket_name: Option<&str>,
+        socket_path: Option<&str>,
+    ) -> crate::error::Result<TmuxTarget> {
+        use crate::error::TmuxMcpError;
+        use crate::tmux::client::{
+            inherited_tmux_socket, is_socket_path_file, validate_socket_name, validate_socket_path,
         };
-        TmuxTarget { socket }
+        if socket_name.is_some() && socket_path.is_some() {
+            return Err(TmuxMcpError::InvalidParameter(
+                "socketName and socketPath are mutually exclusive".to_string(),
+            ));
+        }
+        if let Some(name) = socket_name {
+            validate_socket_name(name).map_err(TmuxMcpError::InvalidParameter)?;
+            return Ok(TmuxTarget {
+                socket: Some(TmuxSocket::Name(name.to_string())),
+            });
+        }
+        if let Some(path) = socket_path {
+            validate_socket_path(path, self.socket_path.as_deref())
+                .map_err(TmuxMcpError::InvalidParameter)?;
+            return Ok(TmuxTarget {
+                socket: Some(TmuxSocket::Path(path.to_string())),
+            });
+        }
+        if let Some(path) = &self.socket_path {
+            if !std::path::Path::new(path).is_absolute() {
+                return Err(TmuxMcpError::InvalidParameter(format!(
+                    "configured TMUX_MCP_SOCKET_PATH must be absolute: {path}"
+                )));
+            }
+            return Ok(TmuxTarget {
+                socket: Some(TmuxSocket::Path(path.clone())),
+            });
+        }
+        if let Some(name) = &self.socket_name {
+            validate_socket_name(name).map_err(TmuxMcpError::InvalidParameter)?;
+            return Ok(TmuxTarget {
+                socket: Some(TmuxSocket::Name(name.clone())),
+            });
+        }
+        if let Some(path) = inherited_tmux_socket() {
+            if !is_socket_path_file(&path) {
+                return Err(TmuxMcpError::TmuxNotAvailable);
+            }
+            return Ok(TmuxTarget {
+                socket: Some(TmuxSocket::Path(path)),
+            });
+        }
+        Ok(TmuxTarget { socket: None })
     }
 }

@@ -13,12 +13,15 @@ use crate::tmux::pane_state::{
     read_pane_state,
 };
 
-const CURSOR_PREFIX: &str = "capture-since-v1:";
+const CURSOR_PREFIX: &str = "capture-since-v2:";
 const STABLE_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureCursor {
     pub version: u32,
+    pub socket_path: String,
+    pub server_pid: u32,
+    pub server_start_time: u64,
     pub pane_id: String,
     pub pane_pid: String,
     pub history_size: i64,
@@ -33,9 +36,16 @@ fn invalid_cursor(reason: &str) -> TmuxMcpError {
 }
 
 pub fn decode_cursor(cursor: &str) -> Result<CaptureCursor> {
-    let encoded = cursor
-        .strip_prefix(CURSOR_PREFIX)
-        .ok_or_else(|| invalid_cursor("unsupported cursor format"))?;
+    if cursor.starts_with("capture-since-v1:") {
+        return Err(invalid_cursor(
+            "capture-since-v1 cursor is obsolete; re-capture without cursor to obtain a server-bound v2 cursor",
+        ));
+    }
+    let encoded = cursor.strip_prefix(CURSOR_PREFIX).ok_or_else(|| {
+        invalid_cursor(
+            "unsupported cursor format (expected capture-since-v2); re-capture without cursor",
+        )
+    })?;
     let raw = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| invalid_cursor("could not decode payload"))?;
@@ -48,8 +58,10 @@ pub fn decode_cursor(cursor: &str) -> Result<CaptureCursor> {
         .get("version")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    if version != 1 {
-        return Err(invalid_cursor("unsupported cursor version"));
+    if version != 2 {
+        return Err(invalid_cursor(
+            "unsupported cursor version; re-capture without cursor",
+        ));
     }
     let get_str = |key: &str| -> Result<String> {
         obj.get(key)
@@ -78,8 +90,16 @@ pub fn decode_cursor(cursor: &str) -> Result<CaptureCursor> {
                 .collect::<Option<Vec<String>>>()
         })
         .ok_or_else(|| invalid_cursor("missing or invalid below_hashes"))?;
+    let server_pid = get_int("server_pid")?;
+    let server_start_time = get_int("server_start_time")?;
+    if server_pid <= 0 || server_start_time <= 0 {
+        return Err(invalid_cursor("invalid server identity"));
+    }
     Ok(CaptureCursor {
-        version: 1,
+        version: 2,
+        socket_path: get_str("socket_path")?,
+        server_pid: server_pid as u32,
+        server_start_time: server_start_time as u64,
         pane_id: get_str("pane_id")?,
         pane_pid: get_str("pane_pid")?,
         history_size: get_int("history_size")?,
@@ -298,11 +318,15 @@ async fn read_delta(
 
 fn build_cursor(
     pane_id: &str,
+    server: &(String, u32, u64, String),
     state: &crate::tmux::models::PaneState,
     cursor_rows: &[String],
 ) -> CaptureCursor {
     CaptureCursor {
-        version: 1,
+        version: 2,
+        socket_path: crate::tmux::client::canonical_or_raw(&server.0),
+        server_pid: server.1,
+        server_start_time: server.2,
         pane_id: pane_id.to_string(),
         pane_pid: state.pane_pid.clone(),
         history_size: state.history_size,
@@ -326,9 +350,18 @@ pub async fn capture_since_for_pane(
     max_bytes: Option<usize>,
 ) -> Result<CaptureSinceResult> {
     let start = Instant::now();
+    let server = crate::tmux::service::read_server_identity(client, target).await?;
     let read = match cursor {
         None => stable_visible(client, target, pane_id, None).await?,
         Some(cursor) => {
+            if cursor.socket_path != crate::tmux::client::canonical_or_raw(&server.0)
+                || cursor.server_pid != server.1
+                || cursor.server_start_time != server.2
+            {
+                return Err(invalid_cursor(
+                    "server instance mismatch (server restarted or socket differs); re-capture without cursor",
+                ));
+            }
             if cursor.pane_id != pane_id {
                 return Err(TmuxMcpError::InvalidParameter(format!(
                     "cursor pane {} does not match requested pane {pane_id}",
@@ -339,7 +372,7 @@ pub async fn capture_since_for_pane(
         }
     };
     let limited = limit_lines(read.lines, max_lines, max_bytes);
-    let new_cursor = build_cursor(pane_id, &read.state, &read.cursor_rows);
+    let new_cursor = build_cursor(pane_id, &server, &read.state, &read.cursor_rows);
     Ok(CaptureSinceResult {
         pane_id: pane_id.to_string(),
         cursor: encode_cursor(&new_cursor),

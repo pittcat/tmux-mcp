@@ -165,21 +165,45 @@ pub struct TargetArgs {
     pub session_id: Option<String>,
     pub session_name: Option<String>,
     pub socket_name: Option<String>,
+    pub socket_path: Option<String>,
 }
 
 impl TargetArgs {
     pub fn from_value(args: &Value) -> Result<Self> {
-        Ok(Self {
+        let targs = Self {
             pane_id: arg_opt_nonempty(args, "paneId")?,
             window_id: arg_opt_nonempty(args, "windowId")?,
             session_id: arg_opt_nonempty(args, "sessionId")?,
             session_name: arg_opt_nonempty(args, "sessionName")?,
             socket_name: arg_opt_nonempty(args, "socketName")?,
-        })
+            socket_path: arg_opt_nonempty(args, "socketPath")?,
+        };
+        if targs.socket_name.is_some() && targs.socket_path.is_some() {
+            return Err(invalid(
+                "socketPath",
+                "is mutually exclusive with socketName",
+            ));
+        }
+        if let Some(id) = &targs.session_id {
+            if !crate::tmux::parser::is_session_id(id) {
+                return Err(invalid("sessionId", "must be a $N session ID (not a name)"));
+            }
+        }
+        if let Some(id) = &targs.window_id {
+            if !crate::tmux::parser::is_window_id(id) {
+                return Err(invalid("windowId", "must be a @N window ID"));
+            }
+        }
+        if let Some(id) = &targs.pane_id {
+            if !crate::tmux::parser::is_pane_id(id) {
+                return Err(invalid("paneId", "must be a %N pane ID"));
+            }
+        }
+        Ok(targs)
     }
 
-    pub fn target(&self, config: &Config) -> TmuxTarget {
-        config.resolve_target(self.socket_name.as_deref())
+    pub fn target(&self, config: &Config) -> Result<TmuxTarget> {
+        config.resolve_target_checked(self.socket_name.as_deref(), self.socket_path.as_deref())
     }
 
     pub fn has_any_pane_target(&self) -> bool {
@@ -201,15 +225,38 @@ pub async fn resolve_session(
     session_name: Option<&str>,
 ) -> Result<String> {
     if let Some(id) = session_id {
-        return Ok(id.to_string());
+        if !crate::tmux::parser::is_session_id(id) {
+            return Err(invalid("sessionId", "must be a $N session ID"));
+        }
+    }
+    let sessions = service::list_sessions(&runtime.client, target).await?;
+    if let Some(id) = session_id {
+        let found = sessions
+            .iter()
+            .find(|session| session.id == id)
+            .ok_or_else(|| TmuxMcpError::SessionNotFound(id.to_string()))?;
+        if let Some(name) = session_name {
+            if found.name != name {
+                return Err(TmuxMcpError::TargetConflict(format!(
+                    "sessionId {id} has a different name than requested sessionName"
+                )));
+            }
+        }
+        return Ok(found.id.clone());
     }
     if let Some(name) = session_name {
-        let sessions = service::list_sessions(&runtime.client, target).await?;
-        return sessions
-            .into_iter()
-            .find(|session| session.name == name)
-            .map(|session| session.id)
-            .ok_or_else(|| TmuxMcpError::SessionNotFound(name.to_string()));
+        let matches: Vec<&crate::tmux::models::TmuxSession> = sessions
+            .iter()
+            .filter(|session| session.name == name)
+            .collect();
+        return match matches.as_slice() {
+            [session] => Ok(session.id.clone()),
+            [] => Err(TmuxMcpError::SessionNotFound(name.to_string())),
+            _ => Err(TmuxMcpError::TargetConflict(format!(
+                "session name is ambiguous ({count} sessions); use sessionId",
+                count = matches.len()
+            ))),
+        };
     }
     Err(TmuxMcpError::InvalidParameter(
         "session target required: provide sessionId or sessionName".to_string(),
@@ -222,6 +269,29 @@ pub async fn resolve_window(
     targs: &TargetArgs,
 ) -> Result<String> {
     if let Some(id) = targs.window_id.as_deref() {
+        if !crate::tmux::parser::is_window_id(id) {
+            return Err(invalid("windowId", "must be a @N window ID"));
+        }
+        let all_windows = service::list_windows(&runtime.client, target, None).await?;
+        if !all_windows.iter().any(|window| window.id == id) {
+            return Err(TmuxMcpError::WindowNotFound(id.to_string()));
+        }
+        if targs.has_session_target() {
+            let session_id = resolve_session(
+                runtime,
+                target,
+                targs.session_id.as_deref(),
+                targs.session_name.as_deref(),
+            )
+            .await?;
+            let session_windows =
+                service::list_windows(&runtime.client, target, Some(&session_id)).await?;
+            if !session_windows.iter().any(|window| window.id == id) {
+                return Err(TmuxMcpError::TargetConflict(format!(
+                    "windowId {id} does not belong to session {session_id}"
+                )));
+            }
+        }
         return Ok(id.to_string());
     }
     if !targs.has_session_target() {
@@ -237,12 +307,20 @@ pub async fn resolve_window(
     )
     .await?;
     let windows = service::list_windows(&runtime.client, target, Some(&session_id)).await?;
-    windows
-        .iter()
-        .find(|window| window.active)
-        .or_else(|| windows.first())
-        .map(|window| window.id.clone())
-        .ok_or_else(|| TmuxMcpError::WindowNotFound(format!("no windows in session {session_id}")))
+    if windows.is_empty() {
+        return Err(TmuxMcpError::WindowNotFound(format!(
+            "no windows in session {session_id}"
+        )));
+    }
+    let active: Vec<&crate::tmux::models::TmuxWindow> =
+        windows.iter().filter(|window| window.active).collect();
+    if active.len() != 1 {
+        return Err(TmuxMcpError::TargetConflict(format!(
+            "session {session_id} has {} active windows; provide windowId explicitly",
+            active.len()
+        )));
+    }
+    Ok(active[0].id.clone())
 }
 
 pub async fn resolve_pane(
@@ -251,6 +329,33 @@ pub async fn resolve_pane(
     targs: &TargetArgs,
 ) -> Result<String> {
     if let Some(id) = targs.pane_id.as_deref() {
+        if !crate::tmux::parser::is_pane_id(id) {
+            return Err(invalid("paneId", "must be a %N pane ID"));
+        }
+        let info = crate::tmux::pane_state::read_pane_info(&runtime.client, target, id).await?;
+        if let Some(window_id) = targs.window_id.as_deref() {
+            if info.window_id != window_id {
+                return Err(TmuxMcpError::TargetConflict(format!(
+                    "paneId {id} belongs to window {}, not {window_id}",
+                    info.window_id
+                )));
+            }
+        }
+        if targs.has_session_target() {
+            let session_id = resolve_session(
+                runtime,
+                target,
+                targs.session_id.as_deref(),
+                targs.session_name.as_deref(),
+            )
+            .await?;
+            let windows = service::list_windows(&runtime.client, target, Some(&session_id)).await?;
+            if !windows.iter().any(|w| w.id == info.window_id) {
+                return Err(TmuxMcpError::TargetConflict(format!(
+                    "paneId {id} is not in a window of session {session_id}"
+                )));
+            }
+        }
         return Ok(id.to_string());
     }
     let window_id = if let Some(id) = targs.window_id.as_deref() {
@@ -263,12 +368,20 @@ pub async fn resolve_pane(
         ));
     };
     let panes = service::list_panes(&runtime.client, target, Some(&window_id)).await?;
-    panes
-        .iter()
-        .find(|pane| pane.active)
-        .or_else(|| panes.first())
-        .map(|pane| pane.id.clone())
-        .ok_or_else(|| TmuxMcpError::PaneNotFound(format!("no panes in window {window_id}")))
+    if panes.is_empty() {
+        return Err(TmuxMcpError::PaneNotFound(format!(
+            "no panes in window {window_id}"
+        )));
+    }
+    let active: Vec<&crate::tmux::models::TmuxPane> =
+        panes.iter().filter(|pane| pane.active).collect();
+    if active.len() != 1 {
+        return Err(TmuxMcpError::TargetConflict(format!(
+            "window {window_id} has {} active panes; provide paneId explicitly",
+            active.len()
+        )));
+    }
+    Ok(active[0].id.clone())
 }
 
 fn pretty_json<T: serde::Serialize>(value: &T) -> Result<String> {
@@ -336,7 +449,7 @@ pub async fn dispatch(runtime: &ToolRuntime, name: &str, args: &Value) -> Result
 
 async fn handle_list_sessions(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let sessions = service::list_sessions(&runtime.client, &target).await?;
     Ok(CallToolResult::ok_text(
         pretty_json(&sessions)?,
@@ -347,7 +460,7 @@ async fn handle_list_sessions(runtime: &ToolRuntime, args: &Value) -> Result<Cal
 async fn handle_find_session(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let name = arg_required_str(args, "name")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let session = service::find_session_by_name(&runtime.client, &target, &name).await?;
     let found = session.is_some();
     let text = match &session {
@@ -362,13 +475,17 @@ async fn handle_find_session(runtime: &ToolRuntime, args: &Value) -> Result<Call
 
 async fn handle_list_windows(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
-    let session_id = if let Some(id) = targs.session_id.as_deref() {
-        Some(id.to_string())
-    } else if targs.session_name.is_some() {
-        Some(resolve_session(runtime, &target, None, targs.session_name.as_deref()).await?)
-    } else {
-        None
+    if targs.window_id.is_some() || targs.pane_id.is_some() {
+        return Err(invalid(
+            "windowId",
+            "list-windows only accepts sessionId/sessionName scope (or neither for global list)",
+        ));
+    }
+    let target = targs.target(&runtime.config)?;
+    let session_id = match (targs.session_id.as_deref(), targs.session_name.as_deref()) {
+        (Some(id), None) => Some(id.to_string()),
+        (None, None) => None,
+        (sid, name) => Some(resolve_session(runtime, &target, sid, name).await?),
     };
     let windows = service::list_windows(&runtime.client, &target, session_id.as_deref()).await?;
     Ok(CallToolResult::ok_text(
@@ -379,7 +496,13 @@ async fn handle_list_windows(runtime: &ToolRuntime, args: &Value) -> Result<Call
 
 async fn handle_list_panes(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    if targs.session_id.is_some() || targs.session_name.is_some() || targs.pane_id.is_some() {
+        return Err(invalid(
+            "windowId",
+            "list-panes only accepts windowId scope (or no windowId for global enumeration); session scope is unsupported",
+        ));
+    }
+    let target = targs.target(&runtime.config)?;
     let panes = service::list_panes(&runtime.client, &target, targs.window_id.as_deref()).await?;
     Ok(CallToolResult::ok_text(
         pretty_json(&panes)?,
@@ -390,7 +513,7 @@ async fn handle_list_panes(runtime: &ToolRuntime, args: &Value) -> Result<CallTo
 async fn handle_capture_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let pane_id = arg_required_str(args, "paneId")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let lines = match args.get("lines") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => Some(
@@ -418,7 +541,7 @@ async fn handle_capture_pane(runtime: &ToolRuntime, args: &Value) -> Result<Call
 async fn handle_create_session(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let name = arg_required_str(args, "name")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let start_directory = arg_start_directory(args)?;
     let environment = arg_environment(args)?;
     let suppress = arg_bool(args, "suppressPersistentHistory", false)?;
@@ -443,7 +566,7 @@ async fn handle_create_session(runtime: &ToolRuntime, args: &Value) -> Result<Ca
 async fn handle_create_window(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let name = arg_required_str(args, "name")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let session_id = resolve_session(
         runtime,
         &target,
@@ -473,7 +596,7 @@ async fn handle_create_window(runtime: &ToolRuntime, args: &Value) -> Result<Cal
 async fn handle_kill_session(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let session_id = arg_required_str(args, "sessionId")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     guard_kill_session(&runtime.client, &target, &runtime.caller, &session_id).await?;
     service::kill_session(&runtime.client, &target, &session_id).await?;
     Ok(CallToolResult::ok_text(
@@ -485,7 +608,7 @@ async fn handle_kill_session(runtime: &ToolRuntime, args: &Value) -> Result<Call
 async fn handle_kill_window(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let window_id = arg_required_str(args, "windowId")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     guard_kill_window(&runtime.client, &target, &runtime.caller, &window_id).await?;
     service::kill_window(&runtime.client, &target, &window_id).await?;
     Ok(CallToolResult::ok_text(
@@ -497,7 +620,7 @@ async fn handle_kill_window(runtime: &ToolRuntime, args: &Value) -> Result<CallT
 async fn handle_kill_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
     let pane_id = arg_required_str(args, "paneId")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     guard_kill_pane(&runtime.client, &target, &runtime.caller, &pane_id).await?;
     service::kill_pane(&runtime.client, &target, &pane_id).await?;
     Ok(CallToolResult::ok_text(
@@ -507,9 +630,10 @@ async fn handle_kill_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToo
 }
 
 async fn handle_split_pane(runtime: &ToolRuntime, args: &Value) -> Result<CallToolResult> {
-    let pane_id = arg_required_str(args, "paneId")?;
+    let _ = arg_required_str(args, "paneId")?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
+    let pane_id = resolve_pane(runtime, &target, &targs).await?;
     let direction = arg_opt_str(args, "direction")?.unwrap_or_else(|| "vertical".to_string());
     if direction != "horizontal" && direction != "vertical" {
         return Err(invalid("direction", "must be 'horizontal' or 'vertical'"));
@@ -544,7 +668,7 @@ async fn handle_execute_command(runtime: &ToolRuntime, args: &Value) -> Result<C
     let raw_mode = arg_bool(args, "rawMode", false)?;
     let no_enter = arg_bool(args, "noEnter", false)?;
     let targs = TargetArgs::from_value(args)?;
-    let target = targs.target(&runtime.config);
+    let target = targs.target(&runtime.config)?;
     let command_id = command::execute_command(
         runtime.registry.clone(),
         &runtime.client,

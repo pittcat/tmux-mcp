@@ -52,6 +52,12 @@ pub enum TmuxMcpError {
 
     #[error("pane snapshot is unstable: {0}")]
     SnapshotUnstable(String),
+
+    #[error("target conflict: {0}")]
+    TargetConflict(String),
+
+    #[error("write outcome is unknown (do not retry automatically): {0}")]
+    WriteOutcomeUnknown(String),
 }
 
 impl IntoResponse for TmuxMcpError {
@@ -66,6 +72,7 @@ impl IntoResponse for TmuxMcpError {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
             TmuxMcpError::TmuxFormatError { .. } => (StatusCode::BAD_GATEWAY, self.to_string()),
+            TmuxMcpError::TargetConflict(_) => (StatusCode::CONFLICT, self.to_string()),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error".to_string(),

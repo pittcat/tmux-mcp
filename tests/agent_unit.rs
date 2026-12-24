@@ -148,7 +148,10 @@ fn spawn_environment_and_start_directory_rules() {
 #[test]
 fn capture_cursor_roundtrip_and_validation() {
     let cursor = CaptureCursor {
-        version: 1,
+        version: 2,
+        socket_path: "/tmp/tmux-501/test".to_string(),
+        server_pid: 4242,
+        server_start_time: 1700000000,
         pane_id: "%1".to_string(),
         pane_pid: "123".to_string(),
         history_size: 10,
@@ -158,12 +161,14 @@ fn capture_cursor_roundtrip_and_validation() {
         below_hashes: vec!["bb".to_string()],
     };
     let encoded = encode_cursor(&cursor);
-    assert!(encoded.starts_with("capture-since-v1:"));
+    assert!(encoded.starts_with("capture-since-v2:"));
     let decoded = decode_cursor(&encoded).unwrap();
     assert_eq!(decoded.pane_id, "%1");
     assert_eq!(decoded.anchor_hash.as_deref(), Some("aa"));
     assert_eq!(decoded.below_hashes, vec!["bb"]);
-    let bad = decode_cursor("capture-since-v1:notbase64").unwrap_err();
+    let bad = decode_cursor("capture-since-v2:notbase64").unwrap_err();
+    let v1 = decode_cursor("capture-since-v1:abc").unwrap_err();
+    assert!(v1.to_string().contains("re-capture without cursor"));
     assert!(bad.to_string().contains("invalid capture-since cursor"));
 }
 

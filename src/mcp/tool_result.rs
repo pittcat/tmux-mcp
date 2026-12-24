@@ -40,6 +40,10 @@ impl CallToolResult {
         } else if let TmuxMcpError::TmuxFormatError { suggestion, .. } = err {
             meta.insert("suggestion".to_string(), json!(suggestion));
         }
+        if matches!(err, TmuxMcpError::WriteOutcomeUnknown(_)) {
+            meta.insert("writeOutcome".to_string(), json!("unknown"));
+            meta.insert("retrySafe".to_string(), json!(false));
+        }
         if let TmuxMcpError::TmuxFormatError {
             operation,
             line,
@@ -52,6 +56,10 @@ impl CallToolResult {
             meta.insert("line".to_string(), json!(line));
             meta.insert("expectedFields".to_string(), json!(expected_fields));
             meta.insert("actualFields".to_string(), json!(actual_fields));
+        }
+        if matches!(err, TmuxMcpError::WriteOutcomeUnknown(_)) {
+            meta.insert("writeOutcome".to_string(), json!("unknown"));
+            meta.insert("retrySafe".to_string(), json!(false));
         }
         Self {
             content: vec![json!({"type": "text", "text": err.to_string()})],
@@ -77,6 +85,8 @@ pub fn error_type(err: &TmuxMcpError) -> &'static str {
         TmuxMcpError::SerializationError(_) => "serialization_error",
         TmuxMcpError::TmuxFormatError { .. } => "tmux_format_error",
         TmuxMcpError::SnapshotUnstable(_) => "snapshot_unstable",
+        TmuxMcpError::TargetConflict(_) => "target_conflict",
+        TmuxMcpError::WriteOutcomeUnknown(_) => "write_outcome_unknown",
     }
 }
 
@@ -84,6 +94,7 @@ pub fn error_expected(err: &TmuxMcpError) -> bool {
     matches!(
         err,
         TmuxMcpError::SnapshotUnstable(_)
+            | TmuxMcpError::TargetConflict(_)
             | TmuxMcpError::SessionNotFound(_)
             | TmuxMcpError::WindowNotFound(_)
             | TmuxMcpError::PaneNotFound(_)
@@ -108,6 +119,14 @@ pub fn error_suggestion(err: &TmuxMcpError) -> Option<String> {
         TmuxMcpError::SnapshotUnstable(_) => {
             Some("Retry snapshot-pane after pane output and resizing settle.".to_string())
         }
+        TmuxMcpError::TargetConflict(_) => Some(
+            "Re-read list-servers/list-sessions/list-windows/list-panes on one explicit socketPath and pass consistent IDs."
+                .to_string(),
+        ),
+        TmuxMcpError::WriteOutcomeUnknown(_) => Some(
+            "Do not repeat the write automatically. Inspect the target socket with list-sessions/list-windows/list-panes to confirm whether it committed."
+                .to_string(),
+        ),
         _ => None,
     }
 }

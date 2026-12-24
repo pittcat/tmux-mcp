@@ -51,7 +51,7 @@ pub async fn list_resources(state: &TransportState) -> Result<Value> {
         state.config.clone(),
         state.caller.clone(),
     );
-    let target = runtime.config.resolve_target(None);
+    let target = runtime.config.resolve_target_checked(None, None)?;
     let mut resources = vec![resource(
         "tmux://sessions".to_string(),
         "Tmux Sessions".to_string(),
@@ -156,7 +156,7 @@ pub async fn read_resource(state: &TransportState, uri: &str) -> Result<Value> {
         state.config.clone(),
         state.caller.clone(),
     );
-    let target = runtime.config.resolve_target(None);
+    let target = runtime.config.resolve_target_checked(None, None)?;
 
     if uri == "tmux://sessions" {
         let sessions = service::list_sessions(&runtime.client, &target).await?;

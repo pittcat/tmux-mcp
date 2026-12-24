@@ -237,17 +237,20 @@ fn test_socket_and_tmux_bin_resolution() {
     let config = tmux_mcp_server::config::Config::from_env().unwrap();
     assert_eq!(config.tmux_bin, "/opt/bin/tmux");
     assert_eq!(
-        config.resolve_target(None).socket,
+        config.resolve_target_checked(None, None).unwrap().socket,
         Some(TmuxSocket::Name("alpha".to_string()))
     );
     guard.set("TMUX_MCP_SOCKET_PATH", "/tmp/custom.sock");
     let config = tmux_mcp_server::config::Config::from_env().unwrap();
     assert_eq!(
-        config.resolve_target(None).socket,
+        config.resolve_target_checked(None, None).unwrap().socket,
         Some(TmuxSocket::Path("/tmp/custom.sock".to_string()))
     );
     assert_eq!(
-        config.resolve_target(Some("beta")).socket,
+        config
+            .resolve_target_checked(Some("beta"), None)
+            .unwrap()
+            .socket,
         Some(TmuxSocket::Name("beta".to_string()))
     );
 }

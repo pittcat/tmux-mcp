@@ -194,6 +194,7 @@ pub async fn execute_command(
 ) -> Result<String> {
     let command_id = Uuid::new_v4().to_string();
 
+    let server_identity = service::read_server_identity(client, &target).await?;
     let execution = CommandExecution {
         id: command_id.clone(),
         pane_id: pane_id.clone(),
@@ -204,6 +205,9 @@ pub async fn execute_command(
         exit_code: None,
         raw_mode: raw_mode || no_enter,
         target: target.clone(),
+        server_pid: Some(server_identity.1),
+        server_start_time: Some(server_identity.2),
+        server_socket: Some(crate::tmux::client::canonical_or_raw(&server_identity.0)),
     };
 
     registry.insert(command_id.clone(), execution);
@@ -256,6 +260,17 @@ pub async fn check_command_status(
                 .to_string(),
         );
         return Ok(Some(execution));
+    }
+
+    if let (Some(expected_pid), Some(expected_start)) =
+        (execution.server_pid, execution.server_start_time)
+    {
+        let current = service::read_server_identity(client, &execution.target).await?;
+        if current.1 != expected_pid || current.2 != expected_start {
+            return Err(TmuxMcpError::TargetConflict(
+                "tmux server instance changed since command was registered".to_string(),
+            ));
+        }
     }
 
     let content = service::capture_pane_content(

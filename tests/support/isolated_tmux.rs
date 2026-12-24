@@ -220,8 +220,42 @@ impl IsolatedTmux {
     }
 }
 
+fn collect_sockets(dir: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_sockets(&path, depth - 1, out);
+            } else if std::fs::symlink_metadata(&path)
+                .map(|m| {
+                    use std::os::unix::fs::FileTypeExt;
+                    m.file_type().is_socket()
+                })
+                .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+}
+
 impl Drop for IsolatedTmux {
     fn drop(&mut self) {
+        let mut extra = Vec::new();
+        collect_sockets(&self.root, 4, &mut extra);
+        for socket in extra {
+            if !self.sockets.borrow().contains(&socket) {
+                let _ = self
+                    .command()
+                    .arg("-S")
+                    .arg(&socket)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
         for socket in self.sockets.borrow().iter().rev() {
             let out = self
                 .command()

@@ -19,6 +19,9 @@ fn create_test_execution(id: &str) -> CommandExecution {
         exit_code: Some(0),
         raw_mode: false,
         target: Default::default(),
+        server_pid: None,
+        server_start_time: None,
+        server_socket: None,
     }
 }
 

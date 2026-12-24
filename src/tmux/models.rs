@@ -38,6 +38,12 @@ pub struct CommandExecution {
     pub raw_mode: bool,
     #[serde(default)]
     pub target: TmuxTarget,
+    #[serde(default)]
+    pub server_pid: Option<u32>,
+    #[serde(default)]
+    pub server_start_time: Option<u64>,
+    #[serde(default)]
+    pub server_socket: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

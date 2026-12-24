@@ -106,6 +106,9 @@ mod tests {
             exit_code: None,
             raw_mode: false,
             target: Default::default(),
+            server_pid: None,
+            server_start_time: None,
+            server_socket: None,
         }
     }
 
