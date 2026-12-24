@@ -123,10 +123,12 @@ impl Config {
             .and_then(|s| s.parse().ok())
             .unwrap_or(600);
 
-        let shell_type = std::env::var("TMUX_MCP_SHELL")
-            .ok()
-            .map(|s| ShellType::parse(&s))
-            .unwrap_or(ShellType::Bash);
+        let shell_type = match std::env::var("TMUX_MCP_SHELL") {
+            Ok(raw) => ShellType::parse(&raw).ok_or_else(|| {
+                anyhow!("Unsupported TMUX_MCP_SHELL value {raw:?}; expected bash, zsh, or fish")
+            })?,
+            Err(_) => ShellType::Bash,
+        };
 
         let wait_max_seconds = parse_wait_max_seconds();
         let max_response_bytes =

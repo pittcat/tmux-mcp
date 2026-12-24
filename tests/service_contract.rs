@@ -20,45 +20,12 @@ fn test_escape_target_regular_name() {
 }
 
 #[test]
-fn test_get_end_marker_text_bash() {
-    let marker = tmux_mcp_server::tmux::service::get_end_marker_text(ShellType::Bash);
-    assert_eq!(marker, "TMUX_MCP_DONE_$?");
-}
-
-#[test]
-fn test_get_end_marker_text_zsh() {
-    let marker = tmux_mcp_server::tmux::service::get_end_marker_text(ShellType::Zsh);
-    assert_eq!(marker, "TMUX_MCP_DONE_$?");
-}
-
-#[test]
-fn test_get_end_marker_text_fish() {
-    let marker = tmux_mcp_server::tmux::service::get_end_marker_text(ShellType::Fish);
-    assert_eq!(marker, "TMUX_MCP_DONE_$status");
-}
-
-#[test]
-fn test_shell_type_exit_code_var_bash() {
-    assert_eq!(ShellType::Bash.exit_code_var(), "$?");
-}
-
-#[test]
-fn test_shell_type_exit_code_var_zsh() {
-    assert_eq!(ShellType::Zsh.exit_code_var(), "$?");
-}
-
-#[test]
-fn test_shell_type_exit_code_var_fish() {
-    assert_eq!(ShellType::Fish.exit_code_var(), "$status");
-}
-
-#[test]
 fn test_shell_type_parse() {
-    assert_eq!(ShellType::parse("bash"), ShellType::Bash);
-    assert_eq!(ShellType::parse("zsh"), ShellType::Zsh);
-    assert_eq!(ShellType::parse("fish"), ShellType::Fish);
-    assert_eq!(ShellType::parse("BASH"), ShellType::Bash); // case insensitive
-    assert_eq!(ShellType::parse("unknown"), ShellType::Bash); // default
+    assert_eq!(ShellType::parse("bash"), Some(ShellType::Bash));
+    assert_eq!(ShellType::parse("zsh"), Some(ShellType::Zsh));
+    assert_eq!(ShellType::parse("fish"), Some(ShellType::Fish));
+    assert_eq!(ShellType::parse("BASH"), Some(ShellType::Bash)); // case insensitive
+    assert_eq!(ShellType::parse("unknown"), None); // rejected
 }
 
 #[test]

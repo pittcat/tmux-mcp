@@ -139,10 +139,13 @@ fn output_run_command() -> Value {
     props.insert("output_truncated".into(), json!({"type": "boolean"}));
     props.insert("output_truncated_lines".into(), json!({"type": "integer"}));
     props.insert("effective_timeout".into(), json!({"type": "number"}));
+    props.insert("output_complete".into(), json!({"type": "boolean"}));
+    props.insert("receipt_source".into(), json!({"type": "string"}));
+    props.insert("compatibility".into(), json!({"type": "string"}));
     json!({
         "type": "object",
         "properties": props,
-        "required": ["pane_id","exit_status","timed_out","elapsed_seconds","output","output_truncated","output_truncated_lines","effective_timeout"]
+        "required": ["pane_id","exit_status","timed_out","elapsed_seconds","output","output_truncated","output_truncated_lines","effective_timeout","output_complete","receipt_source","compatibility"]
     })
 }
 

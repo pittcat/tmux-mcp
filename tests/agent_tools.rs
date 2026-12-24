@@ -153,6 +153,18 @@ impl AgentEnv {
 
 impl Drop for AgentEnv {
     fn drop(&mut self) {
+        let default_sock = self.default_socket();
+        if default_sock.exists() {
+            let _ = Command::new(Self::real_tmux())
+                .arg("-S")
+                .arg(&default_sock)
+                .arg("kill-server")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let socket_dir = self.tmux_tmpdir.join(format!(
             "tmux-{}",
             String::from_utf8_lossy(&Command::new("id").arg("-u").output().unwrap().stdout).trim()

@@ -141,11 +141,18 @@ fn command_result_text(exec: &CommandExecution) -> String {
         }
     } else {
         format!(
-            "Status: {:?}\nExit code: {}\nCommand: {}\n\n--- Output ---\n{}",
+            "Status: {:?}\nExit code: {}\nCommand: {}\n\n--- Output ---\n{}{}",
             exec.status,
-            exec.exit_code.unwrap_or(-1),
+            exec.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
             exec.command,
-            exec.result.clone().unwrap_or_default()
+            exec.result.clone().unwrap_or_default(),
+            if exec.output_complete == Some(false) {
+                "\n[output boundaries incomplete; do not assume output is complete]"
+            } else {
+                ""
+            },
         )
     }
 }

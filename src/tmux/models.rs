@@ -44,6 +44,8 @@ pub struct CommandExecution {
     pub server_start_time: Option<u64>,
     #[serde(default)]
     pub server_socket: Option<String>,
+    #[serde(default)]
+    pub output_complete: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,18 +66,12 @@ pub enum ShellType {
 }
 
 impl ShellType {
-    pub fn parse(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "zsh" => ShellType::Zsh,
-            "fish" => ShellType::Fish,
-            _ => ShellType::Bash,
-        }
-    }
-
-    pub fn exit_code_var(&self) -> &'static str {
-        match self {
-            ShellType::Fish => "$status",
-            _ => "$?",
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "zsh" => Some(ShellType::Zsh),
+            "fish" => Some(ShellType::Fish),
+            "bash" | "sh" => Some(ShellType::Bash),
+            _ => None,
         }
     }
 }
@@ -132,6 +128,9 @@ pub struct RunCommandResult {
     pub output_truncated: bool,
     pub output_truncated_lines: usize,
     pub effective_timeout: f64,
+    pub output_complete: bool,
+    pub receipt_source: String,
+    pub compatibility: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

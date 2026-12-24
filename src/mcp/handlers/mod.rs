@@ -678,6 +678,7 @@ async fn handle_execute_command(runtime: &ToolRuntime, args: &Value) -> Result<C
         raw_mode,
         no_enter,
         runtime.config.shell_type,
+        runtime.config.suppress_history,
     )
     .await?;
     let structured = json!({
@@ -752,6 +753,7 @@ async fn handle_get_command_result(runtime: &ToolRuntime, args: &Value) -> Resul
         "exit_code": exec.exit_code,
         "result": exec.result,
         "raw_mode": exec.raw_mode,
+        "output_complete": exec.output_complete,
         "start_time": exec.start_time,
     });
     Ok(CallToolResult::ok_text(text, Some(structured)))

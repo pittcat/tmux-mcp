@@ -314,3 +314,12 @@ fn test_history_and_shell_env() {
         tmux_mcp_server::tmux::models::ShellType::Fish
     );
 }
+
+#[test]
+#[serial]
+fn test_unknown_shell_env_rejected() {
+    let mut guard = EnvGuard::new();
+    clear_agent_env(&mut guard);
+    guard.set("TMUX_MCP_SHELL", "nushell");
+    assert!(tmux_mcp_server::config::Config::from_env().is_err());
+}

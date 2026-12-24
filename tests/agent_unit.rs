@@ -49,7 +49,8 @@ fn run_command_payload_shape_and_validation() {
         "abc",
     )
     .unwrap();
-    assert!(bash.payload.starts_with(" ("), "{}", bash.payload);
+    assert!(bash.payload.starts_with(" printf"), "{}", bash.payload);
+    assert!(bash.payload.contains(" -c "));
     assert!(bash.payload.contains("__tmux_mcp_s"));
     assert!(bash.payload.contains("@tmux_mcp_status_abc"));
     assert!(bash.payload.contains("tmux_mcp_r_abc"));
@@ -74,9 +75,8 @@ fn run_command_payload_shape_and_validation() {
         "ghi",
     )
     .unwrap();
-    assert!(fish
-        .payload
-        .starts_with("begin; echo hi; end; set __tmux_mcp_s $status;"));
+    assert!(fish.payload.starts_with("printf"), "{}", fish.payload);
+    assert!(fish.payload.contains("set __tmux_mcp_s $status"));
     assert!(fish.payload.contains("$__tmux_mcp_s"));
 
     let multiline = build_run_payload(

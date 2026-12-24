@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Result, TmuxMcpError};
 use crate::tmux::client::{escape_tmux_format, TmuxClient, TmuxTarget};
-use crate::tmux::models::{ShellType, TmuxPane, TmuxSession, TmuxWindow};
+use crate::tmux::models::{TmuxPane, TmuxSession, TmuxWindow};
 use crate::tmux::parser;
 
 fn env_args(environment: Option<&BTreeMap<String, String>>) -> Vec<String> {
@@ -435,7 +435,24 @@ pub async fn clear_pane(client: &TmuxClient, target: &TmuxTarget, pane_id: &str)
         .map(|_| ())
 }
 
-pub async fn send_keys_raw(
+static DELIVERY_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+pub fn delivery_lock(target: &TmuxTarget, pane_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let locks =
+        DELIVERY_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    }
+    let key = format!("{:?}:{}", target.socket, pane_id);
+    map.entry(key)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+pub(crate) async fn send_keys_raw_unlocked(
     client: &TmuxClient,
     target: &TmuxTarget,
     pane_id: &str,
@@ -444,7 +461,7 @@ pub async fn send_keys_raw(
     literal: bool,
     suppress_history: bool,
 ) -> Result<()> {
-    let key_text = if suppress_history {
+    let key_text = if suppress_history && !keys.is_empty() {
         format!(" {keys}")
     } else {
         keys.to_string()
@@ -457,7 +474,9 @@ pub async fn send_keys_raw(
     if literal {
         args.push("-l".to_string());
     }
-    args.push(key_text);
+    if !key_text.is_empty() {
+        args.push(key_text);
+    }
     client.run(target, &args_refs(&args)).await?;
     if enter {
         client
@@ -465,6 +484,31 @@ pub async fn send_keys_raw(
             .await?;
     }
     Ok(())
+}
+
+pub async fn send_keys_raw(
+    client: &TmuxClient,
+    target: &TmuxTarget,
+    pane_id: &str,
+    keys: &str,
+    enter: bool,
+    literal: bool,
+    suppress_history: bool,
+) -> Result<()> {
+    let lock = delivery_lock(target, pane_id);
+    let _guard = tokio::time::timeout(std::time::Duration::from_secs(10), lock.lock())
+        .await
+        .map_err(|_| crate::error::TmuxMcpError::TmuxTimeout(10))?;
+    send_keys_raw_unlocked(
+        client,
+        target,
+        pane_id,
+        keys,
+        enter,
+        literal,
+        suppress_history,
+    )
+    .await
 }
 
 pub async fn send_keys_literal(
@@ -484,8 +528,4 @@ pub async fn send_keys_enter(
     command: &str,
 ) -> Result<()> {
     send_keys_literal(client, target, pane_id, command, true).await
-}
-
-pub fn get_end_marker_text(shell_type: ShellType) -> String {
-    format!("TMUX_MCP_DONE_{}", shell_type.exit_code_var())
 }

@@ -3,7 +3,7 @@
 use chrono::Utc;
 use std::sync::Arc;
 use tmux_mcp_server::state::command_registry::CommandRegistry;
-use tmux_mcp_server::tmux::models::{CommandExecution, CommandStatus, ShellType};
+use tmux_mcp_server::tmux::models::{CommandExecution, CommandStatus};
 
 #[test]
 fn test_command_execution_initial_state() {
@@ -145,29 +145,6 @@ fn test_command_execution_error_state() {
     assert_eq!(execution.exit_code, Some(1));
 }
 
-#[test]
-fn test_marker_text_format() {
-    let marker = format!("TMUX_MCP_DONE_{}", ShellType::Bash.exit_code_var());
-    assert_eq!(marker, "TMUX_MCP_DONE_$?");
-
-    let fish_marker = format!("TMUX_MCP_DONE_{}", ShellType::Fish.exit_code_var());
-    assert_eq!(fish_marker, "TMUX_MCP_DONE_$status");
-}
-
-#[test]
-fn test_start_marker_constant() {
-    let start_marker = "TMUX_MCP_START";
-    // Static string is never empty, verify it contains expected substring
-    assert!(start_marker.contains("MCP"));
-    assert!(start_marker.contains("START"));
-}
-
-#[test]
-fn test_end_marker_prefix_constant() {
-    let end_marker_prefix = "TMUX_MCP_DONE_";
-    assert!(end_marker_prefix.starts_with("TMUX_MCP_DONE_"));
-}
-
 /// Helper to create a pending command execution for testing
 fn create_pending_execution(command: &str) -> CommandExecution {
     CommandExecution {
@@ -183,5 +160,6 @@ fn create_pending_execution(command: &str) -> CommandExecution {
         server_pid: None,
         server_start_time: None,
         server_socket: None,
+        output_complete: None,
     }
 }

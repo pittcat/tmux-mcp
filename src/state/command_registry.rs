@@ -109,6 +109,7 @@ mod tests {
             server_pid: None,
             server_start_time: None,
             server_socket: None,
+            output_complete: None,
         }
     }
 
