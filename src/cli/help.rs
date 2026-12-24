@@ -25,15 +25,17 @@ CONFIGURATION (environment variables):
     TMUX_MCP_SHELL               Shell type: bash|zsh|fish (default: bash)
     TMUX_MCP_WAIT_MAX_SECONDS    Wait tool cap, 1-120 (default: 30)
     TMUX_MCP_MAX_RESPONSE_BYTES  Max response bytes (default: 131072)
-    TMUX_MCP_SOCKET              tmux socket name (-L)
-    TMUX_MCP_SOCKET_PATH         tmux socket path (-S)
+    TMUX_MCP_SOCKET              tmux socket name (-L, name only; mutually exclusive with socketPath)
+    TMUX_MCP_SOCKET_PATH         absolute tmux socket path (-S, explicit config override)
     TMUX_MCP_TMUX_BIN            tmux executable (default: tmux)
     TMUX_MCP_TOOLSETS            Comma list: inspect,manage,execute,teardown
                                  (default: inspect,manage,execute)
-    TMUX_MCP_TOOLS               Comma list of extra allowed tool names
-    TMUX_MCP_EXCLUDE_TOOLS       Comma list of tool names to hide
-    TMUX_MCP_SUPPRESS_HISTORY    1 (default) hides pane command output from
-                                 process history, 0 stores it
+    TMUX_MCP_TOOLS               Comma list of extra allowed tools (e.g. kill-session only);
+                                 teardown tools (4 kill tools) stay off by default. After changing,
+                                 restart the service and refresh client tools/list.
+    TMUX_MCP_EXCLUDE_TOOLS       Comma list of tool names to hide (highest priority)
+    TMUX_MCP_SUPPRESS_HISTORY    1 (default) prefixes sent commands with a space for
+                                 HIST_IGNORE_SPACE/history-ignorespace shells, 0 omits it
 
 BUNDLED SKILLS (embedded in this binary):
     tmux-mcp (--skill user)      Use the tmux MCP server: discover targets,

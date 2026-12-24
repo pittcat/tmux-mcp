@@ -248,7 +248,13 @@ systemctl --user stop tmux-mcp-server
 | `TMUX_MCP_BIND_ADDR` | `127.0.0.1:8090` | HTTP 服务器绑定地址 |
 | `TMUX_MCP_MAX_COMMANDS` | `1000` | 注册表中存储的最大命令数 |
 | `TMUX_MCP_COMMAND_TTL` | `600` | 命令 TTL 秒数 |
-| `TMUX_MCP_SHELL` | `bash` | 默认 shell 类型 (bash/zsh/fish) |
+| `TMUX_MCP_SHELL` | `bash` | 后备 shell 类型（`bash`/`zsh`/`fish`，未知值启动失败；包装命令优先匹配 pane 前台 shell） |
+| `TMUX_MCP_SOCKET` | 未设置 | 默认 socket 名称（`-L`，仅名称不能传路径） |
+| `TMUX_MCP_SOCKET_PATH` | 未设置 | 默认 socket 绝对路径（`-S`，优先于 `TMUX_MCP_SOCKET`） |
+| `TMUX_MCP_TMUX_BIN` | `tmux` | 服务端调用的 tmux 可执行文件 |
+| `TMUX_MCP_TOOLSETS` | `inspect,manage,execute` | 启用的工具集列表（`teardown` 默认关闭） |
+| `TMUX_MCP_TOOLS` | 未设置 | 额外显式启用的单个工具名列表（如 `kill-session`） |
+| `TMUX_MCP_EXCLUDE_TOOLS` | 未设置 | 显式排除的工具名列表（优先级最高） |
 
 ### 连接 Streamable HTTP MCP 客户端
 
@@ -269,6 +275,50 @@ systemctl --user stop tmux-mcp-server
 - `GET /mcp/resources`
 - `GET /mcp/resources/:uri`
 
+## 工具可见性、目标选择与严格输出说明
+
+### 只开放 `kill-session` 示例（teardown 默认关闭）
+
+四个 kill 工具（`kill-session`、`kill-window`、`kill-pane`、`kill-server`）属于 `teardown`，**默认不开放**。判定优先级：`TMUX_MCP_EXCLUDE_TOOLS`（显式排除）> `TMUX_MCP_TOOLS`（单工具显式启用）> `TMUX_MCP_TOOLSETS`（工具集默认值）。MCP `initialize`（`enabledToolCount`）、`tools/list`、直接 `tools/call`、`call-read-tools-batch`（仍仅允许 inspect 工具）和旧版 `GET/POST /mcp/tools...` 全部复用同一个 `is_tool_enabled` 判定。
+
+只开放 `kill-session` 而保留其余三个 kill 工具关闭：
+
+```bash
+# 前台直接运行：
+TMUX_MCP_TOOLSETS=inspect,manage,execute TMUX_MCP_TOOLS=kill-session ./target/release/tmux-mcp-server
+```
+
+对已安装的 launchd/systemd 用户服务，在 service 环境变量中把 `TMUX_MCP_TOOLS` 设为 `kill-session`（plist 的 `EnvironmentVariables` 或 systemd 的 `Environment=`），不要把 `teardown` 加进 `TMUX_MCP_TOOLSETS`，然后：
+
+1. 重启服务以加载新环境变量（运行中的进程不会自动获得新环境）。
+2. 让客户端重连并重新调用 `tools/list` —— 很多客户端在连接时缓存了工具列表，必须刷新后才看到新工具。
+
+### 自我保护范围
+
+- 当守护进程自身运行在 tmux 内（`TMUX`/`TMUX_PANE`）时，拒绝终止自己的 pane、所在 window、所在 session 或所在 server。session 保护会显式枚举**所有窗口**并检查**所有 pane（包括非活动窗口里的非活动 pane）**。若这些查询失败、返回行格式损坏、目标 socket 无法核实或 `TMUX_PANE` 无法核实，一律拒绝操作（失败关闭）。不同 socket 上相同 ID 的 pane 不会被误认为守护进程 pane。
+- 由 launchd 在 tmux 外启动的守护进程，无法从环境变量识别远端 HTTP 调用者坐在哪个 tmux pane 里。破坏性操作前请确认准确的 socket 与 ID；禁止把连续发送 `exit` 当成关闭会话的自动替代方案。
+
+### `socketPath` 与 `socketName`、严格格式错误与迁移示例
+
+- `socketName` 映射 `-L`，只接受名称（传路径会被拒绝并提示改用 `socketPath`）。`socketPath` 映射 `-S`，必须是绝对路径，且位于当前用户 socket 目录（`$TMUX_TMPDIR/tmux-<uid>` 或 `/tmp/tmux-<uid>`，规范化路径使 `/tmp` 与 `/private/tmp` 等价），或等于显式配置的 `TMUX_MCP_SOCKET_PATH`（继承 `TMUX` 的路径同样允许）。两者同时传入会报 `invalid_parameter`。优先级：请求参数 > 配置 `socket_path` > 配置 `socket_name` > 有效继承 `TMUX` > 默认 socket；显式或继承目标失效时报错，绝不静默改投其他 socket。
+- `list-servers` 每个条目返回 `socketPath` 和可直接复用的 `target.socketPath`。零会话但存活的 server 也会返回（`session_count: 0`）；部分探测失败通过 `failed`/`failures`/`incomplete`/`all_failed` 区分于零候选和全部失败。
+- 枚举与 pane 元数据使用每次请求的 ASCII 边界、客户端 `-u` 和严格列数/ID/布尔/数值校验。任何一条非空坏行都会让整次枚举报 `tmux_format_error`（`_meta` 带 `operation`、`line`、`expectedFields`、`actualFields`、`suggestion`，不含标题/屏幕原文），不再返回残缺列表或 `found: false`。
+
+**迁移示例（严格枚举）：**
+
+```text
+以前：find-session {"name":"work"} 遇到部分坏行 -> 返回 {"found":false}，list-sessions 返回 8 行中的 7 行
+现在：返回 isError=true，_meta["tmuxMcp/errorType"]="tmux_format_error"，附行号与期望/实际列数。
+迁移：先用 list-servers 确认目标 socket，后续请求显式传准确的 socketPath/socketName；不要把 tmux_format_error
+      当成“会话不存在”，也不要换到猜想的 socket 重试。解析全部通过后再使用完整列表。
+```
+
+### 命令投递、回执与游标
+
+`run-command` 和非 raw 的 `execute-command` 会把命令作为一个独立引用参数交给匹配 pane shell 的子解释器 `-c` 执行，退出码写入 pane 的 `@tmux_mcp_status_<id>` 选项并触发 `wait-for`。尾分号、注释、未闭合引号等用户语法不会破坏外层回执。退出码来自选项（独立于屏幕文本），输出从完整滚屏（`-S -`）按本次唯一整行标记截取并给出 `output_complete`。非 shell 前台程序和 alternate-screen TUI 在包装模式下会被拒绝（请用 `rawMode` 或 `send-keys`）。子 `-c` 继承 pane cwd 与环境变量，但 `cd`、别名、函数和 shell 历史修改不会传回外层 shell（见 `compatibility` 字段）。超时绝不自动补发、发送 Ctrl-C 或 `exit`；创建/重命名返回 `write_outcome_unknown` 时也禁止自动重放写入。
+
+`capture-since` 游标升级为 `capture-since-v2:`，绑定 server PID/启动时间与 socket 路径。旧 `capture-since-v1:` 游标及 server 重启后的游标会返回错误并提示**不带 `cursor`** 重新调用 `capture-since` 获取新基线。
+
 ## 可用资源
 
 - `tmux://sessions` - 列出所有 tmux 会话
@@ -285,9 +335,11 @@ systemctl --user stop tmux-mcp-server
 - `create-session` - 创建新的 tmux 会话
 - `create-window` - 在 tmux 会话中创建新窗口
 - `split-pane` - 水平或垂直分割 tmux 窗格，可设置大小
-- `kill-session` - 终止 tmux 会话
-- `kill-window` - 终止 tmux 窗口
-- `kill-pane` - 终止 tmux 窗格
+- `run-command` - 运行单行 shell 命令，返回已验证退出码与按边界截取的输出
+- `kill-session` - 终止 tmux 会话（`teardown`，默认关闭）
+- `kill-window` - 终止 tmux 窗口（`teardown`，默认关闭）
+- `kill-pane` - 终止 tmux 窗格（`teardown`，默认关闭）
+- `kill-server` - 终止 tmux 服务器（`teardown`，默认关闭）
 - `execute-command` - 在 tmux 窗格中执行命令
 - `get-command-result` - 获取执行命令的结果
 

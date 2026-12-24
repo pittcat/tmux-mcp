@@ -27,12 +27,12 @@ If the server source is not in the current workspace, ask the user for the repos
 - `src/mcp/registry.rs`: single tool catalog, names, schemas, output schemas, annotations, toolsets. Add or change tool metadata and input/output schemas here.
 - `src/mcp/handlers/`: shared dispatch and per-domain tool handlers. Runtime state includes the bounded command registry, config, and caller identity.
 - `src/mcp/tool_result.rs`: `CallToolResult`, structured content, error `_meta`, result byte limiting, argument redaction.
-- `src/mcp/toolsets.rs` / toolset filtering: `inspect`, `manage`, `execute`, `teardown`; teardown tools stay disabled by default.
+- `src/mcp/toolset.rs` and `Config::is_tool_enabled` (`src/config.rs`): `inspect`, `manage`, `execute`, `teardown`; teardown tools (the four kill tools) stay disabled by default. Explicit `exclude_tools` > explicit `tools` > toolset defaults; `tools/list`, direct call, batch, legacy REST, and `initialize` `enabledToolCount` must agree.
 - `src/tmux/client.rs` and `src/tmux/service.rs`: argv-only tmux execution, socket targeting (`-L`/`-S`), output parsing. Never build shell command strings from user input.
-- `src/tmux/parser.rs`: field separator parsing for sessions, windows, and panes.
+- `src/tmux/parser.rs`: per-request random ASCII separator formats and strict parsers returning `TmuxFormatError` on malformed rows (never drop bad lines into partial lists).
 - `src/tmux/command.rs`: `execute-command`, `run-command`, and command result tracking.
 - `src/tmux/pane_state.rs`, `capture_since.rs`, `wait.rs`: snapshot state, cursors, waits, truncation.
-- `src/tmux/safety.rs`: caller identity and self-kill protection.
+- `src/tmux/safety.rs`: caller identity and fail-closed self-kill protection across all session windows and non-active panes.
 - `src/state/command_registry.rs`: bounded command state with TTL.
 - `src/transport/http.rs`: stateless Streamable HTTP `/mcp`, legacy REST routes, JSON-RPC handlers, `initialize` instructions/capabilities, tool filtering, resources, prompts. Tool schemas must be shared, not duplicated in transport code.
 - `src/config.rs`: environment variables, defaults, validation, socket targeting.

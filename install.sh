@@ -107,6 +107,10 @@ Notes:
       never killed and causes the install to stop.
     - Automatic service/client configuration only targets loopback addresses.
       Full installs share the user-level service across projects.
+      Teardown tools (kill-session/kill-window/kill-pane/kill-server) are disabled
+      by default. To enable only kill-session, add Environment="TMUX_MCP_TOOLS=kill-session"
+      (or plist TMUX_MCP_TOOLS key) to the user service and restart it, then reconnect
+      the client and re-run tools/list. Do not add teardown to defaults.
     - Config and manifest writes are atomic; failed installs roll back this
       run's writes where unchanged and report any paths needing manual review.
 
@@ -231,6 +235,8 @@ Environment="RUST_LOG=info"
 Environment="TMUX_MCP_BIND_ADDR=$BIND_ADDR"
 Environment="TMUX_MCP_MAX_COMMANDS=$MAX_COMMANDS"
 Environment="TMUX_MCP_COMMAND_TTL=$COMMAND_TTL"
+# Teardown tools stay disabled by default. Optional single-tool override:
+# Environment="TMUX_MCP_TOOLS=kill-session" (restart service + client tools/list refresh)
 
 [Install]
 WantedBy=default.target
@@ -405,6 +411,10 @@ setup_launchd_service() {
         <string>$COMMAND_TTL</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <!-- Teardown tools disabled by default; optional explicit single tool:
+        <key>TMUX_MCP_TOOLS</key>
+        <string>kill-session</string>
+        (restart service and refresh client tools/list after changing) -->
     </dict>
 
     <key>KeepAlive</key>

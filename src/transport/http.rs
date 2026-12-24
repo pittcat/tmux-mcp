@@ -297,6 +297,10 @@ fn handle_initialize(state: &TransportState, params: &Value) -> Result<Value, Js
             "resources": {},
             "prompts": {}
         },
+        "enabledToolCount": tool_specs()
+            .into_iter()
+            .filter(|spec| state.config.is_tool_enabled(spec.name, spec.toolset))
+            .count(),
         "serverInfo": {
             "name": "tmux-mcp-server",
             "version": "1.0.0"
